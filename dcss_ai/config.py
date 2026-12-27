@@ -35,6 +35,7 @@ DEFAULTS = {
 
     # Timeouts
     "silent_timeout": 60,   # seconds with no output = stuck
+    "max_stalled_decisions": 12,  # consecutive LLM decisions with unchanged game state
     "max_retries": 5,       # consecutive timeouts before saving and stopping
     "turn_timeout": 120,    # per-turn timeout (seconds)
 

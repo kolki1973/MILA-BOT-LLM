@@ -213,6 +213,56 @@ class DCSSGame(GameState, GameActions, UIHandler, OverlayStats):
             for msg in self._ws.quit_game():
                 self._process_msg(msg)
 
+    def terminal_screen_pending(self) -> bool:
+        """A zero-HP or game-over screen needs protocol handling, not LLM input.
+
+        HP alone is NOT proof of death (e.g. Felid revival).
+        Only game_ended confirms the actual outcome.
+        """
+        return self._in_game and (
+            (self._max_hp > 0 and self._hp <= 0)
+            or (self._current_popup or {}).get("type") == "game-over"
+        )
+
+    def finish_terminal_screen(self, max_steps: int = 8) -> bool:
+        """Advance only known terminal UI, bounded; never send quit or save.
+
+        Crawl 0.35 shows More, the death inventory, then game-over before
+        sending exit_reason to WebTiles. A revival can return to live play
+        instead. Stop as soon as the server ends the game or HP recovers.
+        """
+        if not self._ws:
+            return not self.terminal_screen_pending()
+        for _ in range(max_steps):
+            for msg in self._ws.recv_messages(timeout=0.25):
+                self._process_msg(msg)
+            if not self.terminal_screen_pending():
+                return True
+            popup = self._current_popup or {}
+            menu = self._current_menu or {}
+            title = menu.get("title", "")
+            if isinstance(title, dict):
+                title = title.get("text", "")
+            title = _strip_formatting(str(title)).strip().lower()
+            death_message = any(m.strip().startswith("You die") for m in self._messages[-15:])
+            if popup.get("type") == "game-over":
+                key = "key_esc"
+            elif menu and death_message and self._hp <= 0 and title.startswith(
+                ("gear:", "inventory", "consumables:", "books:", "miscellaneous:")
+            ):
+                key = "key_esc"
+            elif not menu and not popup and self._input_mode == MODE_MORE:
+                key = " "
+            else:
+                # Unknown or mandatory prompts are not answered blindly.
+                continue
+            self._ws.send_key(key)
+            for msg in self._ws.recv_messages(timeout=1.0):
+                self._process_msg(msg)
+            if not self.terminal_screen_pending():
+                return True
+        return not self.terminal_screen_pending()
+
     def save_game(self) -> bool:
         """Save a live character without using the destructive quit command.
 
@@ -227,6 +277,10 @@ class DCSSGame(GameState, GameActions, UIHandler, OverlayStats):
         try:
             for msg in self._ws.recv_messages(timeout=0.1):
                 self._process_msg(msg)
+            if self.terminal_screen_pending():
+                self.finish_terminal_screen()
+                if self.terminal_screen_pending() or not self._in_game:
+                    return self._exit_reason == "saved"
             for _ in range(3):
                 if not self._in_game:
                     return self._exit_reason == "saved"
@@ -276,6 +330,8 @@ class DCSSGame(GameState, GameActions, UIHandler, OverlayStats):
             self._process_msg(msg)
         if not self._in_game or self._session_ended or self._is_dead:
             return ["Game has ended"]
+        if self.terminal_screen_pending():
+            return ["Terminal screen pending; wait for deterministic game-over handling."]
         if not menu_ok and self._pending_prompt:
             if self._pending_prompt == "stat_increase":
                 return ["[ERROR: Stat increase pending. Call choose_stat('s'), choose_stat('i'), or choose_stat('d').]"]

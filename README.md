@@ -84,6 +84,7 @@ These paths are ignored by Git. Never commit model weights, passwords, user data
 - DCSS 0.35 parser/action updates (map and monster deltas, menus, consumables, input modes, save/quit handling).
 - Autonomous live play, structured tool calls, isolated benchmark/pilot and save/resume verified on the original Gentoo installation.
 - Local logs for evaluating tool decisions and exporting cases for Lua strategy review.
+- Bounded deterministic death-screen handling (More, death inventory, game-over); only the server-confirmed result counts as death. A zero-HP revival may return to normal play. An unchanged state for 12 consecutive LLM decisions triggers save-and-stop instead of an indefinite GPU retry loop.
 - This is experimental research code, not an optimal DCSS player. It can get stuck, make poor tactical choices or die. The fresh-clone installer was assembled from the working native setup; it still needs a complete clean-machine installation/build test. The tests in `test.sh` run without the game or model.
 
 ## Credits and licensing

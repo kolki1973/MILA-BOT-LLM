@@ -282,3 +282,114 @@ def test_resumed_orb_carrier_uses_confirmed_status(game):
     assert not game._has_orb
     game._process_msg({"msg":"player","status":[{"light":"Orb","col":13}]})
     assert game._has_orb
+
+
+def test_death_inventory_then_game_over_is_drained_without_llm(game):
+    game._process_msg({"msg":"player","hp":0,"hp_max":33})
+    game._process_msg({"msg":"msgs","messages":[{"text":"You die..."}]})
+    game._process_msg({"msg":"menu","title":{"text":"Gear: 5/52 gear slots"}})
+    game._ws = MagicMock()
+    game._ws.recv_messages.side_effect = [
+        [], [{"msg":"close_menu"},{"msg":"ui-push","type":"game-over"}],
+        [], [{"msg":"ui-pop"},{"msg":"game_ended","reason":"dead"},{"msg":"go_lobby"}],
+    ]
+    assert game.terminal_screen_pending() and not game.is_dead
+    assert game.finish_terminal_screen()
+    assert game.is_dead and game._deaths == 1 and not game._in_game
+    assert [c.args for c in game._ws.send_key.call_args_list] == [("key_esc",),("key_esc",)]
+    game._ws.save_game.assert_not_called()
+    game._ws.quit_game.assert_not_called()
+
+
+def test_zero_hp_revival_is_not_final_death(game):
+    game._process_msg({"msg":"player","hp":0,"hp_max":20,"lives":1})
+    game._process_msg({"msg":"input_mode","mode":5})
+    game._ws = MagicMock()
+    game._ws.recv_messages.side_effect = [[], [{"msg":"player","hp":20},{"msg":"input_mode","mode":1}]]
+    assert game.finish_terminal_screen()
+    assert game._in_game and not game.is_dead and game._deaths == 0
+    game._ws.send_key.assert_called_once_with(" ")
+
+
+def test_unknown_zero_hp_prompt_stops_without_blind_input(game):
+    game._process_msg({"msg":"player","hp":0,"hp_max":20})
+    game._process_msg({"msg":"input_mode","mode":8})
+    game._ws = MagicMock()
+    game._ws.recv_messages.return_value = []
+    assert not game.finish_terminal_screen(max_steps=2)
+    assert game.terminal_screen_pending() and not game.is_dead
+    game._ws.send_key.assert_not_called()
+    assert not game.save_game()
+    game._ws.save_game.assert_not_called()
+
+
+def test_alive_inventory_not_dismissed_by_terminal_handler(game):
+    game._process_msg({"msg":"player","hp":12,"hp_max":20})
+    game._process_msg({"msg":"menu","title":{"text":"Gear: 4/52 gear slots"}})
+    game._ws = MagicMock()
+    game._ws.recv_messages.return_value = []
+    assert game.finish_terminal_screen()
+    game._ws.send_key.assert_not_called()
+    assert game._in_game and not game.is_dead
+
+
+def test_progress_signature_ignores_repeated_failed_attempts(game):
+    from dcss_ai.driver import DCSSDriver
+    driver = DCSSDriver.__new__(DCSSDriver)
+    driver.dcss = game
+    game._process_msg({"msg":"player","hp":12,"hp_max":20,"turn":100})
+    before = driver._progress_signature()
+    handler = next(t["handler"] for t in build_tools(game) if t["name"] == "new_attempt")
+    assert "already active" in handler({})
+    assert driver._progress_signature() == before
+    game._process_msg({"msg":"player","turn":101})
+    assert driver._progress_signature() != before
+
+
+def _fake_session_driver(game, max_stalled=3):
+    import logging
+    from unittest.mock import AsyncMock
+    from dcss_ai.driver import DCSSDriver
+    from dcss_ai.providers.base import SessionResult
+    driver = DCSSDriver.__new__(DCSSDriver)
+    driver.dcss = game
+    driver.kb = Mock()
+    driver.config = {"model":"test", "silent_timeout":60, "max_retries":5,
+                     "max_stalled_decisions":max_stalled}
+    driver.running = True
+    driver._shutdown = False
+    driver._save_failed = False
+    driver.logger = logging.getLogger("test-driver")
+    driver.load_system_prompt = Mock(return_value="Test")
+    driver.build_turn_prompt = Mock(return_value="Continue")
+    driver.total_usage = {}
+    driver.analyzer = Mock()
+    driver.analyzer.apply = AsyncMock()
+    session = Mock()
+    session.usage_totals = {}
+    session.send = AsyncMock(return_value=SessionResult(False, "", {}))
+    driver.provider = Mock()
+    driver.provider.create_session = AsyncMock(return_value=session)
+    return driver, session
+
+
+def test_driver_stops_after_repeated_tool_without_real_progress(game):
+    import asyncio
+    game._process_msg({"msg":"player","hp":12,"hp_max":20,"turn":100})
+    driver, session = _fake_session_driver(game)
+    asyncio.run(driver.run_game_session())
+    assert session.send.await_count == 3
+    assert not driver.running and game._in_game
+
+
+def test_driver_resolves_death_before_any_new_model_request(game):
+    import asyncio
+    game._process_msg({"msg":"player","hp":0,"hp_max":33})
+    game._process_msg({"msg":"msgs","messages":[{"text":"You die..."}]})
+    game._process_msg({"msg":"ui-push","type":"game-over"})
+    game._ws = MagicMock()
+    game._ws.recv_messages.side_effect = [[], [{"msg":"game_ended","reason":"dead"},{"msg":"go_lobby"}]]
+    driver, session = _fake_session_driver(game)
+    asyncio.run(driver.run_game_session())
+    assert session.send.await_count == 0
+    assert game.is_dead and not game._in_game and game._deaths == 1

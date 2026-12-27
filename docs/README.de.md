@@ -34,4 +34,6 @@ Das Skript lädt das offizielle DCSS-Release 0.35.0, kompiliert nativ, richtet e
 
 Spielsaves, Accountdaten, Konfiguration, Logs, Erfahrungsdaten und Modelle bleiben im lokalen Projektordner und werden von Git ignoriert. JSONL-Erfahrungsdaten können genutzt werden, um für einen Lua-Bot Regeln abzuleiten; das ist kein automatisches Training des LLM.
 
+Bei einem Todesbildschirm schließt der Treiber die bekannten Abschlussdialoge ohne LLM. Erst die Servermeldung bestätigt den Tod. Bei zwölf Entscheidungen ohne Fortschritt wird angehalten und ein lebender Charakter nach Möglichkeit gespeichert.
+
 Das Projekt ist experimentell. Autonomer Spielbetrieb und Speicher-/Fortsetzungslogik wurden auf dem Gentoo-Entwicklungsrechner geprüft. Eine komplette Neuinstallation dieses Veröffentlichungsskripts auf einem sauberen Rechner steht noch aus. Lizenz- und Herkunftshinweise: [PROVENANCE.md](PROVENANCE.md).

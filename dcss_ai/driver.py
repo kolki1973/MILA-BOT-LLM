@@ -25,7 +25,7 @@ from dcss_ai.game import DCSSGame
 from dcss_ai.tools import build_tools
 from dcss_ai.experience import ExperienceRecorder, export_cases
 from dcss_ai.providers import get_provider
-from dcss_ai.providers.base import LLMProvider, LLMSession
+from dcss_ai.providers.base import LLMProvider, LLMSession, SessionResult
 from dcss_ai.config import load_config, DEFAULTS
 from dcss_ai.knowledge import KnowledgeBase
 from dcss_ai.analyzer import DeathAnalyzer
@@ -180,6 +180,29 @@ class DCSSDriver:
             "last_messages": last_messages,
         }
 
+    def _progress_signature(self):
+        """Actual game progress, rather than merely an attempted tool call."""
+        g = self.dcss
+        menu = g._current_menu or {}
+        popup = g._current_popup or {}
+        inventory = tuple((i.get("slot"), i.get("name"), i.get("quantity"), i.get("equipped"))
+                          for i in g.get_inventory())
+        return (g._in_game, g._attempt, g._exit_reason, g._wins, g._deaths,
+                g.turn, g.place, g.depth, g.position, g.hp, g.mp, g.xl,
+                g._pending_prompt, g._input_mode, str(menu.get("title")),
+                popup.get("type"), inventory)
+
+    def _resolve_terminal_screen(self) -> bool:
+        if not self.dcss.terminal_screen_pending():
+            return True
+        self.logger.info("Terminal screen detected; resolving WebTiles UI without LLM.")
+        if self.dcss.finish_terminal_screen():
+            return True
+        self.logger.error("Terminal screen did not resolve; stopping to avoid GPU retry loop.")
+        self.running = False
+        self._save_failed = True
+        return False
+
     async def run_game_session(self) -> None:
         """Run one complete game as a single LLM session."""
         system_prompt = self.load_system_prompt()  # Load with no place/xl initially
@@ -221,6 +244,8 @@ class DCSSDriver:
             wins_before = self.dcss._wins
             attempts_before = self.dcss._attempt
             nudge_count = 0  # consecutive SDK completions without tool calls
+            stalled_decisions = 0
+            max_stalled = max(1, int(self.config.get("max_stalled_decisions", 12)))
 
             while self.running and retries < MAX_RETRIES:
                 if not self.dcss._in_game and not self.dcss._session_ended:
@@ -234,9 +259,26 @@ class DCSSDriver:
                 self.logger.info("Sending prompt to LLM...")
 
                 try:
-                    result = await session.send(prompt)
+                    before = self._progress_signature()
+                    if not self._resolve_terminal_screen():
+                        break
+                    if self.dcss._exit_reason:
+                        result = SessionResult(True, "", getattr(session, "usage_totals", {}))
+                    else:
+                        result = await session.send(prompt)
                     if not self.running:
                         break
+                    if not self._resolve_terminal_screen():
+                        break
+
+                    if self._progress_signature() == before and not self.dcss._exit_reason:
+                        stalled_decisions += 1
+                        if stalled_decisions >= max_stalled:
+                            self.logger.warning("No game-state progress for %d LLM decisions; saving and stopping.", stalled_decisions)
+                            self.running = False
+                            break
+                    else:
+                        stalled_decisions = 0
 
                     if self.dcss._exit_reason and not self.dcss._is_dead and self.dcss._wins == wins_before:
                         self.logger.info("Game ended: %s", self.dcss._exit_reason)
@@ -521,7 +563,9 @@ class DCSSDriver:
 
         # WebTiles must remain running until the save is confirmed.
         try:
-            if self.dcss._in_game:
+            if self.dcss.terminal_screen_pending():
+                self._resolve_terminal_screen()
+            if self.dcss._in_game and not self.dcss.terminal_screen_pending():
                 self.logger.info("Saving current character (Ctrl-S)...")
                 saved = self.dcss.save_game()
                 if saved:
