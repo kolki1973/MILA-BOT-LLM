@@ -35,35 +35,39 @@ class WebTilesConnection:
     
     def __init__(self, url: str):
         self.url = url
-        self._ws = websockets.sync.client.connect(url)
+        self._ws_context = websockets.sync.client.connect(url)
+        self._ws = self._ws_context.__enter__()
         self._decompressor = zlib.decompressobj(-15)  # Raw deflate, stateful
         self._queue: deque = deque()
+        self._recv_lock = threading.Lock()
         self._last_msg_time = time.time()
         self._ping_stop = threading.Event()
         self._ping_thread = threading.Thread(target=self._ping_loop, daemon=True)
         self._ping_thread.start()
     
     def _ping_loop(self):
-        """Background thread that sends keepalive pings every 30s of inactivity.
-        Also drains incoming messages to catch and respond to server pings."""
+        """Drain pings without racing the interactive reader or deflate state."""
         while not self._ping_stop.wait(10):
+            if not self._recv_lock.acquire(blocking=False):
+                continue
             try:
-                # Drain any pending messages (this auto-responds to server pings via _decode)
                 if self._ws:
-                    try:
-                        raw = self._ws.recv(timeout=0)
-                        msgs = self._decode(raw)
-                        # Queue any non-ping messages for later processing
-                        for msg in msgs:
-                            if msg.get("msg") != "ping":
-                                self._queue.append(msg)
-                    except (TimeoutError, Exception):
-                        pass
-                # Also send proactive pong if idle
+                    while True:
+                        try:
+                            raw = self._ws.recv(timeout=0)
+                        except TimeoutError:
+                            break
+                        self._queue.extend(m for m in self._decode(raw)
+                                           if m.get("msg") != "ping")
                 if time.time() - self._last_msg_time > 30:
                     self.ping()
-            except Exception:
+            except websockets.exceptions.ConnectionClosed:
                 break
+            except Exception:
+                logger.exception("WebTiles keepalive failed")
+                break
+            finally:
+                self._recv_lock.release()
 
     def ping(self) -> None:
         """Send a keepalive ping to prevent server timeout."""
@@ -94,6 +98,11 @@ class WebTilesConnection:
         self._last_msg_time = time.time()
     
     def recv_messages(self, timeout: float = 0.1) -> List[dict]:
+        # A persistent raw-deflate stream must be decoded in receive order.
+        with self._recv_lock:
+            return self._recv_messages_locked(timeout)
+
+    def _recv_messages_locked(self, timeout: float) -> List[dict]:
         """Receive and return all available messages, waiting up to timeout seconds.
         Returns empty list on timeout.
         """
@@ -114,7 +123,7 @@ class WebTilesConnection:
                 break
             except websockets.exceptions.ConnectionClosed as e:
                 logger.error(f"WebSocket connection closed during recv: {e}")
-                break
+                raise
             
             msgs = self._decode(raw)
             result.extend(msgs)
@@ -125,7 +134,7 @@ class WebTilesConnection:
                     while True:
                         raw2 = self._ws.recv(timeout=0)
                         result.extend(self._decode(raw2))
-                except (TimeoutError, websockets.exceptions.ConnectionClosed):
+                except TimeoutError:
                     pass
                 break
         
@@ -214,108 +223,112 @@ class WebTilesConnection:
                     break
         return game_ids
     
-    def start_game(self, game_id: str, species: str, background: str, weapon: str) -> List[dict]:
-        """Start a new game. Handles character creation prompts.
-        Returns all messages received during startup.
-        """
+    def start_game(self, game_id: str, species: str, background: str, weapon: str, *, resume_only: bool = False) -> List[dict]:
+        """Start/resume a game, using the menu ID rather than focus events."""
         self._send({"msg": "play", "game_id": game_id})
-        
-        choices = [c for c in [species, background, weapon] if c]  # filter empty
-        choice_idx = 0
+        choices = {"species-main": species, "background-main": background,
+                   "weapon-main": weapon}
+        answered = set()
         all_msgs = []
-        
-        # Loop: wait for either "map" (game started) or need to send a choice
-        deadline = time.time() + 30.0
-        while time.time() < deadline:
-            msgs = self.recv_messages(timeout=2.0)
+        got_map = False
+        active_player = False
+        ready = False
+        deadline = time.monotonic() + 30.0
+        while time.monotonic() < deadline:
+            msgs = self.recv_messages(timeout=1.0)
             all_msgs.extend(msgs)
-            
-            got_map = False
             for msg in msgs:
                 mt = msg.get("msg")
-                if mt == "map":
+                if mt == "ui-push" and msg.get("type") == "newgame-choice":
+                    if resume_only:
+                        raise RuntimeError("Expected saved character, but character creation appeared. No selection made.")
+                    menu = msg.get("main-items", {})
+                    menu_id = menu.get("menu_id")
+                    generation = msg.get("generation_id", menu_id)
+                    if generation in answered:
+                        continue
+                    if menu_id not in choices:
+                        raise RuntimeError(f"Unknown character creation menu: {menu_id}")
+                    options = [chr(b["hotkey"]) for b in menu.get("buttons", [])
+                               if isinstance(b.get("hotkey"), int)
+                               and 0 <= b["hotkey"] < 128]
+                    chosen = choices[menu_id]
+                    if not chosen and menu_id == "weapon-main" and options:
+                        chosen = options[0]
+                    if chosen not in options:
+                        raise ValueError(f"Invalid {menu_id} selection {chosen!r}; "
+                                         f"available: {', '.join(options)}")
+                    self.send_key(chosen)
+                    answered.add(generation)
+                elif mt == "map":
                     got_map = True
-                elif mt == "ui-state" and msg.get("type") == "newgame-choice":
-                    # Character creation menu — send next choice or default
-                    if choice_idx < len(choices):
-                        logger.debug(f"Newgame choice #{choice_idx}: sending '{choices[choice_idx]}'")
-                        self.send_key(choices[choice_idx])
-                        choice_idx += 1
-                    else:
-                        # Extra prompt (e.g. weapon) — pick first option
-                        logger.debug(f"Extra newgame choice (menu={msg.get('menu_id','')}), sending 'a'")
-                        self.send_key("a")
-            
-            if got_map:
+                elif mt == "player":
+                    if msg.get("hp", 0) > 0 and msg.get("depth", 0) > 0:
+                        active_player = True
+                elif mt == "input_mode":
+                    ready = msg.get("mode") == 1
+                elif mt in ("game_ended", "go_lobby"):
+                    raise RuntimeError(f"Game ended during startup: {msg.get('reason', mt)}")
+            if got_map and active_player and ready:
                 return all_msgs
-        
-        raise RuntimeError("Timeout starting game")
-    
-    def quit_game(self) -> None:
-        """Abandon current game (Ctrl-Q + 'yes' to confirm). Deletes save."""
-        # Clear any blocking prompts first (stat increase, etc.)
-        # Stat prompts can't be escaped — must answer them
+        raise RuntimeError("Timeout waiting for initial playable game state")
+
+    def quit_game(self) -> List[dict]:
+        """Abandon an active game and return all events, including its outcome."""
+        received = []
+
+        def drain(timeout):
+            msgs = self.recv_messages(timeout=timeout)
+            received.extend(msgs)
+            return msgs
+
+        def in_lobby(msgs):
+            return any(m.get("msg") == "go_lobby" for m in msgs)
+
+        # Clear blocking screens; the mandatory stat prompt needs a real answer.
         for _ in range(5):
-            msgs = self.recv_messages(timeout=0.3)
-            saw_mode7 = False
-            for msg in msgs:
-                if msg.get("msg") == "input_mode" and msg.get("mode") == 7:
-                    saw_mode7 = True
-                # Check for stat prompt text in any message type
-                text = str(msg)
-                if "(S)trength" in text or "Uppercase letters" in text:
-                    self.send_key("S")
-                    time.sleep(0.3)
-                    saw_mode7 = False  # handled it
-            if saw_mode7:
-                # Mode 7 but not stat prompt — try escape
-                self.send_key("key_esc")
-            else:
-                self.send_key("key_esc")
+            msgs = drain(0.3)
+            if in_lobby(msgs):
+                return received
+            if any("(S)trength" in str(m) or "Uppercase letters" in str(m) for m in msgs):
+                self.send_key("S")
+                time.sleep(0.3)
+            self.send_key("key_esc")
             time.sleep(0.1)
-        self.recv_messages(timeout=0.3)  # drain
-        
-        # Send Ctrl+Q
+        if in_lobby(drain(0.3)):
+            return received
+
         self.send_key("key_ctrl_q")
-        
-        # Wait for text input prompt (mode 7 + init_input)
+        # Confirm the text prompt using the proven per-character pacing.
         for _ in range(10):
-            msgs = self.recv_messages(timeout=1.0)
-            got_text_prompt = False
-            for msg in msgs:
-                if msg.get("msg") == "go_lobby":
-                    return
-                if msg.get("msg") == "input_mode" and msg.get("mode") == 7:
-                    got_text_prompt = True
-                if msg.get("msg") == "init_input":
-                    got_text_prompt = True
-            if got_text_prompt:
-                # Confirm with "quit" (0.34+) or "yes" (older)
+            msgs = drain(1.0)
+            if in_lobby(msgs):
+                return received
+            if any(m.get("msg") == "init_input" or
+                   (m.get("msg") == "input_mode" and m.get("mode") == 7) for m in msgs):
                 for ch in "quit":
                     self.send_key(ch)
-                    import time as _t; _t.sleep(0.05)
+                    time.sleep(0.05)
                 self.send_key("key_enter")
                 break
-        
-        # Escape through post-quit screens until lobby
         for _ in range(10):
-            msgs = self.recv_messages(timeout=1.0)
-            for msg in msgs:
-                if msg.get("msg") == "go_lobby":
-                    return
+            if in_lobby(drain(1.0)):
+                return received
             self.send_key("key_esc")
-    
-    def save_game(self) -> None:
-        """Save and exit to lobby (Ctrl-S)."""
+        raise RuntimeError("No lobby return after quit; game outcome not confirmed")
+
+    def save_game(self) -> Tuple[bool, List[dict]]:
+        """Request a save, returning the actual lobby result and terminal events."""
         self.send_key("key_ctrl_s")
-        self.wait_for("go_lobby", timeout=10.0)
+        return self.wait_for("go_lobby", timeout=15.0)
     
     def disconnect(self) -> None:
-        """Close connection."""
+        """Close the websocket context and stop its keepalive worker."""
         self._ping_stop.set()
         if self._ws:
             try:
-                self._ws.close()
-            except Exception:
-                pass
-            self._ws = None
+                self._ws_context.__exit__(None, None, None)
+            finally:
+                self._ws = None
+        if self._ping_thread is not threading.current_thread():
+            self._ping_thread.join(timeout=1.0)

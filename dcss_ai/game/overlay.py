@@ -60,12 +60,18 @@ class OverlayStats:
         """Call when the character dies. Increments death counter."""
         if not self._is_dead:
             return "You're not dead! HP: {}/{}. Keep playing.".format(self._hp, self._max_hp)
-        self._deaths += 1
+        if not self._outcome_counted:
+            self._deaths += 1
+            self._outcome_counted = True
         self._session_ended = True
         self.update_overlay(f"Died: {cause}" if cause else "Died.")
 
     def record_win(self):
+        if self._exit_reason != "won":
+            return "No server-confirmed win yet."
         """Call when the character wins. Increments win counter."""
-        self._wins += 1
+        if not self._outcome_counted:
+            self._wins += 1
+            self._outcome_counted = True
         self._session_ended = True
         self.update_overlay("WON! 🎉")

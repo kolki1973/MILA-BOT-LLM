@@ -12,7 +12,7 @@ You're streaming on Twitch. Call `narrate()` at least once every 5 game actions 
 
 Every response MUST include at least one tool call. Never plan without acting.
 - Unsure what to do → `auto_explore()`
-- Floor explored → `go_downstairs()`
+- Only after the game confirms the floor is fully explored, or a tactical reason requires descent → `go_downstairs()`. At a fresh D:1 with no enemies, auto_explore first; the dungeon exit is not a downstairs. A timeout does not mean exploration completed.
 - Can't find stairs → `get_landmarks()`
 
 ## Notepad
@@ -69,7 +69,7 @@ pray()
 
 ### Interface
 ```
-respond(action)             # "yes" / "no" / "escape"
+respond(action)             # yes/no/escape/confirm/direction while targeting
 choose_stat(stat)           # Level up: "s" (STR), "i" (INT), "d" (DEX)
 select_menu_item(key)       # Menu hotkey
 dismiss()                   # Close menu/popup (Escape)
@@ -78,7 +78,7 @@ dismiss()                   # Close menu/popup (Escape)
 ### Session
 ```
 new_attempt()               # Call once at game start
-start_game(species_key, background_key, weapon_key)
+start_game(species_key, background_key, weapon_key) # 0.35: b=Minotaur, j=Berserker
 record_win()                # Call on win
 narrate(thought)            # Stream commentary (REQUIRED)
 suggest(message, category)  # Submit feedback/feature requests to developers
@@ -103,3 +103,5 @@ suggest(message, category)  # Submit feedback/feature requests to developers
 
 On death: say GAME_OVER (death data is captured automatically).
 On win: call `record_win()`, then GAME_OVER.
+
+**DCSS 0.35 inventory:** Gear uses letters a-z/A-Z. Consumables (scrolls, potions, wands) have separate letters; use the exact reference, e.g. consumable:b, when calling use_item/examine/zap_wand. Never assume a consumable and gear with the same letter are the same item. Use the reference in the CURRENT Inventory section, not the bare letter in a pickup message. Current Enemies is authoritative; recent messages and remembered map glyphs can describe enemies no longer visible. When targeting, respond with a direction, confirm, or escape.

@@ -11,19 +11,23 @@ class UIHandler:
     """Mixin providing UI interaction methods (menus, popups)."""
 
     def read_ui(self) -> str:
-        if self._current_menu:
-            return self.read_menu()
         if self._current_popup:
             return self.read_popup()
+        if self._current_menu:
+            return self.read_menu()
+        if self._pending_prompt:
+            return f"Pending prompt: {self._pending_prompt}"
         return "No menu or popup is currently open."
 
     def dismiss(self) -> str:
-        if self._current_menu:
-            return self.close_menu()
         if self._current_popup:
             return self.dismiss_popup()
-        self._ws.send_key("key_esc")
-        return "Escape pressed."
+        if self._current_menu:
+            return self.close_menu()
+        if self._pending_prompt == "stat_increase":
+            return "Stat increase cannot be dismissed. Call choose_stat()."
+        result = self._act("key_esc", menu_ok=True)
+        return "\n".join(result) or "Escape pressed."
 
     def read_menu(self) -> str:
         if not self._current_menu:
@@ -65,70 +69,51 @@ class UIHandler:
     def select_menu_item(self, key: str) -> str:
         if not self._current_menu:
             return "No menu is currently open."
-        self._ws.send_key(key)
-        time.sleep(0.3)
-        msgs = self._ws.recv_messages(timeout=1.0)
-        menu_closed = False
-        for msg in msgs:
-            self._process_msg(msg)
-            mt = msg.get("msg")
-            if mt == "close_menu":
-                menu_closed = True
-                self._current_menu = None
-                self._menu_items = []
-            elif mt in ("menu", "update_menu", "update_menu_items"):
-                self._handle_menu_msg(msg)
-        if menu_closed:
-            return f"Menu closed after pressing '{key}'."
-        elif self._current_menu:
-            return f"Pressed '{key}'. Menu still open. Use read_menu() to see updated state."
-        return f"Pressed '{key}'."
+        self._act(key, menu_ok=True)
+        if self._current_menu:
+            return f"Pressed '{key}'. Menu still open. Use read_ui() to see updated state."
+        return f"Menu closed after pressing '{key}'."
 
     def close_menu(self) -> str:
         if not self._current_menu:
             return "No menu is currently open."
-        self._ws.send_key("key_esc")
-        time.sleep(0.3)
-        msgs = self._ws.recv_messages(timeout=1.0)
-        for msg in msgs:
-            self._process_msg(msg)
-            if msg.get("msg") == "close_menu":
-                self._current_menu = None
-                self._menu_items = []
-        self._current_menu = None
-        self._menu_items = []
-        return "Menu closed."
+        self._act("key_esc", menu_ok=True)
+        return "Menu still open." if self._current_menu else "Menu closed."
 
     def _handle_menu_msg(self, msg: dict):
         mt = msg.get("msg")
         if mt == "menu":
-            self._current_menu = msg
-            self._menu_items = msg.get("items", [])
-        elif mt == "update_menu":
-            if self._current_menu:
-                for k, v in msg.items():
-                    if k != "msg":
-                        self._current_menu[k] = v
-                if "items" in msg:
-                    self._menu_items = msg["items"]
-        elif mt == "update_menu_items":
-            chunk_start = msg.get("chunk_start", 0)
-            new_items = msg.get("items", [])
-            for i, item in enumerate(new_items):
-                idx = chunk_start + i
-                if idx < len(self._menu_items):
-                    self._menu_items[idx] = item
+            self._current_menu = dict(msg)
+            self._menu_items = []
+        elif not self._current_menu:
+            return
+        if mt == "update_menu":
+            self._current_menu.update({k: v for k, v in msg.items() if k != "msg"})
+        if "items" in msg:
+            start = msg.get("chunk_start", 0)
+            for i, item in enumerate(msg["items"], start=start):
+                while len(self._menu_items) <= i:
+                    self._menu_items.append({})
+                # Item updates are deltas, too.
+                if mt == "update_menu_items":
+                    self._menu_items[i].update(item)
                 else:
-                    self._menu_items.append(item)
+                    self._menu_items[i] = dict(item)
+        if "total_items" in msg:
+            self._menu_items = self._menu_items[:msg["total_items"]]
 
     def _handle_ui_msg(self, msg: dict):
         mt = msg.get("msg")
         if mt == "ui-push":
-            self._current_popup = msg
-        elif mt == "ui-state" and self._current_popup:
-            for k, v in msg.items():
-                if k != "msg":
-                    self._current_popup[k] = v
+            self._popup_stack.append(dict(msg))
+        elif mt == "ui-pop":
+            if self._popup_stack:
+                self._popup_stack.pop()
+        elif mt == "ui-state" and self._popup_stack:
+            popup = self._popup_stack[-1]
+            if msg.get("type") == popup.get("type"):
+                popup.update({k: v for k, v in msg.items() if k != "msg"})
+        self._current_popup = self._popup_stack[-1] if self._popup_stack else None
 
     def read_popup(self) -> str:
         if not self._current_popup:
@@ -164,12 +149,5 @@ class UIHandler:
     def dismiss_popup(self) -> str:
         if not self._current_popup:
             return "No popup is currently open."
-        self._ws.send_key("key_esc")
-        time.sleep(0.3)
-        msgs = self._ws.recv_messages(timeout=1.0)
-        for msg in msgs:
-            self._process_msg(msg)
-            if msg.get("msg") == "ui-pop":
-                self._current_popup = None
-        self._current_popup = None
-        return "Popup dismissed."
+        self._act("key_esc", menu_ok=True)
+        return "Popup still open." if self._current_popup else "Popup dismissed."

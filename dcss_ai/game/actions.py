@@ -1,5 +1,6 @@
 """GameActions mixin: all turn-consuming actions."""
 import logging
+from .protocol import TARGET_MODES, item_letter
 from typing import List
 
 logger = logging.getLogger(__name__)
@@ -35,16 +36,16 @@ class GameActions:
     def auto_explore(self) -> List[str]:
         turn_before = self._turn
         result = self._act("o")
-        if self._turn == turn_before:
-            # Check if explore was interrupted by an enemy vs floor being done
-            enemies = self.get_nearby_enemies()
-            recent = " ".join(result).lower()
-            if "no reachable target" in recent:
-                result.append("[Floor explored but unreachable enemies remain (behind water/lava). Ignore them and go downstairs.]")
-            elif enemies or "is nearby" in recent or "comes into view" in recent:
-                result.append("[Explore interrupted by enemy.]")
-            else:
-                result.append("[Floor fully explored. Call go_downstairs() to auto-travel to the nearest downstairs and descend.]")
+        # WebTiles 0.35 reports "Done exploring." when the floor is complete.
+        # Zero turns alone can also mean a blocked action, timeout or UI prompt.
+        recent = " ".join(result).lower()
+        enemies = self.get_nearby_enemies()
+        if "done exploring." in recent:
+            result.append("[Floor fully explored. Call go_downstairs() to travel to known stairs and descend.]")
+        elif enemies or "is nearby" in recent or "comes into view" in recent:
+            result.append("[Explore interrupted by enemy.]")
+        elif self._turn == turn_before:
+            result.append("[Exploration made no confirmed progress; check the current state and messages.]")
         return result
 
     def auto_fight(self) -> List[str]:
@@ -65,6 +66,8 @@ class GameActions:
         return self._act(".")
 
     def go_upstairs(self) -> List[str]:
+        if self._place == "Dungeon" and self._depth == 1 and not self._has_orb:
+            return ["[D:1 has the dungeon exit, not a retreat floor. Do not leave without the Orb. Explore instead, or handle visible threats.]"]
         if self._current_menu or self._current_popup:
             self.dismiss()
         depth_before = self._depth
@@ -174,11 +177,8 @@ class GameActions:
             return None
 
     def pickup(self) -> List[str]:
-        # Check if there are items at current position
-        px, py = self._position
-        items_here = self._items.get((px, py), []) if hasattr(self, '_items') else []
-        if not items_here:
-            return ["Nothing to pick up here."]
+        # WebTiles map deltas don't contain an authoritative item-stack list.
+        # Let the server decide if anything is available on the current cell.
         msgs = self._act(",")
         if self._current_menu:
             msgs.append("[A pickup menu opened \u2014 use read_ui() to see items, select_menu_item() to pick specific items, or dismiss() to cancel]")
@@ -187,50 +187,15 @@ class GameActions:
     def use_ability(self, key: str) -> List[str]:
         return self._act("a", key)
 
-    def cast_spell(self, key: str, direction: str = "") -> List[str]:
-        # Stage 1: open spell menu and select spell
-        self._ws.send_key("z")
-        self._ws.send_key(key)
-        import time
-        time.sleep(0.15)
-        msgs = self._ws.recv_messages(timeout=0.5)
-        targeting = False
-        for msg in msgs:
-            self._process_msg(msg)
-            if msg.get("msg") == "input_mode" and msg.get("mode") in (4, 7):
-                targeting = True
-        if targeting:
-            # Stage 2: aim and fire
-            if direction:
-                # Send direction then Enter to confirm targeting
-                dir_key = self._dir_key(direction)
-                self._ws.send_key(dir_key)
-                time.sleep(0.1)
-                result = self._act("key_enter")
-            else:
-                # Auto-target: press Enter/. to fire at default target
-                result = self._act("key_enter")
-            # If spell didn't resolve (e.g. "can't see that place"),
-            # we may still be in targeting mode — escape to clean up
-            if any("can't see" in m.lower() or "can't reach" in m.lower() for m in result):
-                self._ws.send_key("key_esc")
-                time.sleep(0.1)
-                self._ws.recv_messages(timeout=0.3)  # drain
-                result.append("[Spell targeting cancelled — target not visible. Try without direction to auto-target nearest enemy.]")
-            # If still stuck in targeting/aiming mode, escape
-            elif any("aiming:" in m.lower() or "press:" in m.lower() for m in result):
-                self._ws.send_key("key_esc")
-                time.sleep(0.1)
-                self._ws.recv_messages(timeout=0.3)
-                result.append("[Spell targeting failed — escaped aiming mode. Try cast_spell without direction.]")
+    def _finish_targeting(self, result: List[str], direction: str = "") -> List[str]:
+        if self._input_mode not in TARGET_MODES:
             return result
-        else:
-            # Spell was instant or failed — drain remaining
-            more_msgs = self._ws.recv_messages(timeout=0.3)
-            for msg in more_msgs:
-                self._process_msg(msg)
-            msg_start = max(0, len(self._messages) - 5)
-            return self._messages[msg_start:]
+        keys = [self._dir_key(direction)] if direction else []
+        keys.append("key_enter")
+        return result + self._act(*keys, menu_ok=True)
+
+    def cast_spell(self, key: str, direction: str = "") -> List[str]:
+        return self._finish_targeting(self._act("z", key), direction)
 
     def _dir_key(self, direction: str) -> str:
         key_map = {"n": "key_dir_n", "s": "key_dir_s", "e": "key_dir_e", "w": "key_dir_w",
@@ -250,7 +215,10 @@ class GameActions:
         return self._act("W", key)
 
     def drop(self, key: str) -> List[str]:
-        return self._act("d", key)
+        item = self.resolve_item(key)
+        if not item or key.startswith("consumable:"):
+            return ["Use the inventory drop menu for a consumable; drop_item accepts a gear letter."]
+        return self._act("d", item_letter(*item))
 
     def pray(self) -> List[str]:
         if not self._god or self._god.lower() in ("", "none", "no god"):
@@ -267,9 +235,13 @@ class GameActions:
         return self._act(stat, menu_ok=True)
 
     def respond(self, action: str) -> List[str]:
-        key_map = {"yes": "Y", "no": "N", "escape": "key_esc"}
-        key = key_map.get(action.lower(), "key_esc")
-        return self._act(key, menu_ok=True)
+        action = action.lower()
+        if self._input_mode in TARGET_MODES and action in ("n", "s", "e", "w", "ne", "nw", "se", "sw"):
+            return self._act(self._dir_key(action), menu_ok=True)
+        key_map = {"yes": "Y", "no": "N", "escape": "key_esc", "confirm": "key_enter"}
+        if action not in key_map:
+            return ["Invalid response. Use yes, no, escape, confirm, or a direction while targeting."]
+        return self._act(key_map[action], menu_ok=True)
 
     def escape(self) -> List[str]:
         return self._act("key_esc", menu_ok=True)
@@ -278,16 +250,20 @@ class GameActions:
         return self._act(*list(keys))
 
     def zap_wand(self, slot: str, direction: str = "") -> List[str]:
-        keys = ["V", slot]
-        if direction:
-            keys.append(self._dir_key(direction))
-        return self._act(*keys)
+        resolved = self.resolve_item(slot)
+        if not resolved or resolved[1].get("base_type") != 3:
+            return ["No wand at that inventory reference."]
+        letter = item_letter(*resolved)
+        return self._finish_targeting(self._act("v", letter), direction)
 
     def evoke(self, slot: str) -> List[str]:
         return self._act("v", slot)
 
     def throw_item(self, slot: str, direction: str) -> List[str]:
-        return self._act("F", slot, self._dir_key(direction))
+        resolved = self.resolve_item(slot)
+        if not resolved or resolved[1].get("base_type") != 1:
+            return ["No throwable missile at that inventory reference."]
+        return self._finish_targeting(self._act("F", item_letter(*resolved)), direction)
 
     def put_on_jewelry(self, slot: str) -> List[str]:
         return self._act("P", slot)
@@ -395,6 +371,9 @@ class GameActions:
             return None
         
         while actions < max_actions:
+            if self._stop_requested:
+                stop_reason = "shutdown requested"
+                break
             # --- Pre-action checks ---
             turn_at_loop_start = self._turn
             

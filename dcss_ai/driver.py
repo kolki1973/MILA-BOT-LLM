@@ -23,6 +23,7 @@ from typing import Optional
 
 from dcss_ai.game import DCSSGame
 from dcss_ai.tools import build_tools
+from dcss_ai.experience import ExperienceRecorder, export_cases
 from dcss_ai.providers import get_provider
 from dcss_ai.providers.base import LLMProvider, LLMSession
 from dcss_ai.config import load_config, DEFAULTS
@@ -45,7 +46,7 @@ class DCSSDriver:
         }
         
         # Initialize knowledge base and analyzer
-        knowledge_dir = Path(__file__).parent.parent / "knowledge"
+        knowledge_dir = Path(os.environ.get("MILA_KNOWLEDGE_DIR", str(Path(__file__).parent.parent / "knowledge")))
         self.kb = KnowledgeBase(knowledge_dir)
         # Analyzer gets provider after provider init in run_forever()
         self.analyzer = None
@@ -69,11 +70,14 @@ class DCSSDriver:
         self._loop = None
         self._shutdown = False
         self._active_session = None
+        self._last_recorder = None
+        self._save_failed = False
 
     def _signal_handler(self, signum, frame):
         print(f"\n[Signal {signum}] Shutting down...", flush=True)
         self.running = False
         self._shutdown = True
+        self.dcss._stop_requested = True
         # Signal the active session to stop
         if self._active_session and hasattr(self._active_session, '_shutdown'):
             self._active_session._shutdown = True
@@ -112,15 +116,10 @@ class DCSSDriver:
         """
         state = self.dcss.get_state_text()
         
-        # Get current place/xl for knowledge filtering
-        try:
-            stats = self.dcss.get_stats()
-            place = stats.get("place")
-            xl = stats.get("xl")
-        except Exception:
-            place = None
-            xl = None
-        
+        # get_stats() is display text, not a dict. Use the actual parsed state.
+        place = f"{self.dcss.place}:{self.dcss.depth}" if self.dcss.place else None
+        xl = self.dcss.xl
+
         # Refresh knowledge when place changes
         if place != self._last_knowledge_place:
             self._last_knowledge_context = self.kb.get_knowledge_for_context(place, xl)
@@ -186,17 +185,22 @@ class DCSSDriver:
         system_prompt = self.load_system_prompt()  # Load with no place/xl initially
         tools = build_tools(self.dcss, knowledge_base=self.kb)
 
+        recorder = None
+        if self.config.get("experience_dir"):
+            recorder = ExperienceRecorder(self.config["experience_dir"], self.config["model"])
+            tools = recorder.wrap(tools, self.dcss)
+            self.logger.info("Local experience log: %s", recorder.path)
         session = await self.provider.create_session(system_prompt, tools, self.config["model"])
         self._active_session = session
+        self._last_recorder = recorder
 
         # Track tool activity to detect hangs
         SILENT_TIMEOUT = self.config["silent_timeout"]
         MAX_RETRIES = self.config["max_retries"]
 
         kickoff_prompt = (
-            "Start a new DCSS game. Call new_attempt() first, then start_game(). "
-            "Try a different species/background combo than last time — experiment! "
-            "Then begin exploring. Good luck!"
+            "Start a new DCSS game. Call ONLY new_attempt() now. You will choose "
+            "your own character with start_game() on the next decision."
         )
 
         continue_prompt = (
@@ -207,20 +211,36 @@ class DCSSDriver:
         try:
             self.logger.info(f"Starting game session (attempt #{self.dcss._attempt + 1})")
             self.dcss._session_ended = False  # reset for new session
-            prompt = kickoff_prompt
+            self.dcss._exit_reason = None
+            prompt = self.build_turn_prompt("Existing character resumed. Do not start a new attempt or character; continue playing.") if self.dcss._in_game else kickoff_prompt
+            if recorder and self.dcss._in_game:
+                from dcss_ai.experience import snapshot
+                recorder.write("resume", state=snapshot(self.dcss))
             retries = 0
             self.dcss._is_dead = False  # reset for new game
             wins_before = self.dcss._wins
+            attempts_before = self.dcss._attempt
             nudge_count = 0  # consecutive SDK completions without tool calls
 
             while self.running and retries < MAX_RETRIES:
+                if not self.dcss._in_game and not self.dcss._session_ended:
+                    if self.dcss._attempt > attempts_before:
+                        prompt = ("Call start_game() NOW. Choose your own species/background and "
+                                  "weapon; do not call other tools until the game starts.")
+                    else:
+                        prompt = kickoff_prompt
                 session.last_tool_time = _time.time()
                 session.last_delta_time = _time.time()
                 self.logger.info("Sending prompt to LLM...")
 
                 try:
                     result = await session.send(prompt)
-                    
+                    if not self.running:
+                        break
+
+                    if self.dcss._exit_reason and not self.dcss._is_dead and self.dcss._wins == wins_before:
+                        self.logger.info("Game ended: %s", self.dcss._exit_reason)
+                        break
                     if result.completed:
                         # SDK thinks it's done — but check if the game actually ended
                         if self.dcss._is_dead or self.dcss._wins > wins_before:
@@ -369,18 +389,22 @@ class DCSSDriver:
                     prompt = continue_prompt
 
             if retries >= MAX_RETRIES:
-                self.logger.warning(f"Stuck after {MAX_RETRIES} retries, abandoning THIS game (will start a new one)")
-                # Try to cleanly quit the stuck game
-                try:
-                    self.dcss.quit_game()
-                except Exception:
-                    pass
+                self.logger.warning("Too many retries; saving current character and stopping instead of abandoning it")
+                self.running = False
 
             self.logger.info(f"Game session ended. Deaths: {self.dcss._deaths}, Wins: {self.dcss._wins}")
 
         except Exception as e:
             self.logger.error(f"Error during game session: {e}")
         finally:
+            if recorder:
+                reason = self.dcss._exit_reason or ("interrupted" if self._shutdown else "session_ended")
+                try:
+                    recorder.finish(self.dcss, reason, getattr(session, "usage_totals", {}))
+                    path, count = export_cases(self.config["experience_dir"])
+                    self.logger.info("Lua review export: %s (%d cases)", path, count)
+                except (OSError, ValueError, TypeError) as exc:
+                    self.logger.error("Experience finalization failed: %s", exc)
             # Accumulate usage from this session's provider
             if session and hasattr(session, 'usage_totals'):
                 for k in self.total_usage:
@@ -395,12 +419,13 @@ class DCSSDriver:
         # Start overlay SSE server
         from dcss_ai.overlay import start_server as start_sse
         sse_port = self.config.get("overlay_port", 8889)
-        sse_server = await start_sse(sse_port)
+        sse_server = await start_sse(sse_port, host=self.config.get("overlay_host", "127.0.0.1"))
 
         # Initialize LLM provider
         self.provider = get_provider(self.config["provider"], 
                                       base_url=self.config.get("base_url"),
-                                      api_key=self.config.get("api_key"))
+                                      api_key=self.config.get("api_key"),
+                                      config=self.config)
         await self.provider.start()
         self.logger.info(f"LLM provider '{self.config["provider"]}' connected")
 
@@ -424,6 +449,24 @@ class DCSSDriver:
         try:
             while self.running:
                 try:
+                    if self.config.get("save_dir") and not self.dcss._in_game:
+                        username = self.config["username"]
+                        if Path(username).name != username or not username:
+                            raise ValueError("Invalid local save username")
+                        save_path = Path(self.config["save_dir"]) / (username + ".cs")
+                        if save_path.is_file():
+                            self.logger.info("Saved character found; resuming without new character selection: %s", save_path.name)
+                            try:
+                                self.dcss.resume_game()
+                            except Exception as exc:
+                                self.logger.error("Resume not confirmed; stopping without replacing save: %s", exc)
+                                self._save_failed = True
+                                self.running = False
+                                break
+                            self.logger.info("Character resumed: %s:%s, turn %s, HP %s/%s",
+                                             self.dcss.place, self.dcss.depth, self.dcss.turn, self.dcss.hp, self.dcss.max_hp)
+                    if not self.running:
+                        break
                     game_count += 1
                     self.logger.info(f"=== Game #{game_count} ===")
 
@@ -476,18 +519,32 @@ class DCSSDriver:
         print(f"  API time:      {self.total_usage['total_duration_ms']/1000:.1f}s")
         print(f"{'='*50}\n")
 
-        # Clean up game
+        # WebTiles must remain running until the save is confirmed.
         try:
             if self.dcss._in_game:
-                self.logger.info("Quitting current game...")
-                self.dcss.quit_game()
-        except Exception:
-            pass
-
-        self.dcss.disconnect()
-        await self.provider.stop()
+                self.logger.info("Saving current character (Ctrl-S)...")
+                saved = self.dcss.save_game()
+                if saved:
+                    self.logger.info("SAVE CONFIRMED — character can be resumed on next start.")
+                else:
+                    self._save_failed = True
+                    self.logger.error("Save NOT confirmed. No quit command was sent; server will be allowed to shut down normally.")
+                if self._last_recorder:
+                    self._last_recorder.write("checkpoint", confirmed=saved,
+                                              reason=self.dcss._exit_reason, turn=self.dcss.turn)
+        except Exception as exc:
+            self._save_failed = True
+            self.logger.error("Save not confirmed: %s", exc)
+        finally:
+            try:
+                self.dcss.disconnect(save=False)
+            except Exception as exc:
+                self.logger.warning("Socket close: %s", exc)
+            await self.provider.stop()
+            sse_server.close()
+            await sse_server.wait_closed()
         self.logger.info("Driver stopped.")
-        return 0
+        return 1 if self._save_failed else 0
 
 
 async def main():
@@ -501,7 +558,7 @@ async def main():
     parser.add_argument("--provider", default=None,
                         help=f"LLM provider (default: {DEFAULTS['provider']})")
     parser.add_argument("--base-url", dest="base_url", default=None,
-                        help="(reserved for future providers)")
+                        help="Provider endpoint (Ollama: local HTTP URL)")
     parser.add_argument("--api-key", dest="api_key", default=None,
                         help="(reserved for future providers)")
     parser.add_argument("--model", default=None,
@@ -516,6 +573,10 @@ async def main():
                         help=f"Model for post-death analysis (default: {DEFAULTS['analyzer_model']})")
     parser.add_argument("--no-analyzer", dest="analyzer_enabled", action="store_false", default=None,
                         help="Disable LLM-based post-death analysis")
+    parser.add_argument("--save-dir", default=None,
+                        help="Local WebTiles save directory; resume existing character on startup")
+    parser.add_argument("--experience-dir", default=None,
+                        help="Directory for local JSONL observations and Lua review export")
     parser.add_argument("--debug", action="store_true", default=False,
                         help="Enable debug logging (tool calls, etc.)")
     args = parser.parse_args()

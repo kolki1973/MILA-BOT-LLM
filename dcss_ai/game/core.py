@@ -14,6 +14,8 @@ from .actions import GameActions
 from .ui import UIHandler
 from .overlay import OverlayStats
 from .utils import _strip_formatting, _strip_html
+from .protocol import (INVENTORY_LIMIT, MODE_COMMAND, MODE_NORMAL, MODE_MORE,
+                       MODE_PROMPT, MODE_YESNO, TARGET_MODES, tile_flags)
 
 logger = logging.getLogger(__name__)
 
@@ -33,6 +35,9 @@ class DCSSGame(GameState, GameActions, UIHandler, OverlayStats):
         self._in_game = False
         self._game_ids: List[str] = []
         self._stats_path = stats_path
+        self._stop_requested = False
+        self._saving = False
+        self._last_start_resumed = False
 
         # Persistent stats (loaded from overlay file)
         self._attempt = 0
@@ -40,6 +45,15 @@ class DCSSGame(GameState, GameActions, UIHandler, OverlayStats):
         self._deaths = 0
         self._load_persistent_stats()
 
+        self._reset_game_state()
+
+    def _reset_game_state(self):
+        """Clear character-local state without losing connection/session counters."""
+        self._in_game = False
+        self._exit_reason = None
+        self._outcome_counted = False
+        self._has_orb = False
+        self._input_mode = None
         # Player stats
         self._hp = 0
         self._max_hp = 0
@@ -73,10 +87,12 @@ class DCSSGame(GameState, GameActions, UIHandler, OverlayStats):
         self._messages: List[str] = []
         self._map_cells: Dict[Tuple[int, int], str] = {}
         self._tile_fg: Dict[Tuple[int, int], int] = {}
+        self._tile_bg: Dict[Tuple[int, int], int] = {}
         self._cell_features: Dict[Tuple[int, int], int] = {}
         self._cell_overlays: Dict[Tuple[int, int], Dict[str, Any]] = {}
         self._monsters: Dict[Tuple[int, int], Dict[str, Any]] = {}
-        self._monster_names: Dict[int, str] = {}
+        self._monster_info: Dict[int, Dict[str, Any]] = {}
+        self._popup_stack: List[Dict[str, Any]] = []
 
         # Menu state
         self._current_menu: Optional[Dict[str, Any]] = None
@@ -108,7 +124,7 @@ class DCSSGame(GameState, GameActions, UIHandler, OverlayStats):
         self._sh_mod: int = 0
         self._doom: int = 0
         self._lives: int = 0
-        self._deaths: int = 0
+        self._character_deaths: int = 0
 
         # Notepad
         self._notepad: Dict[str, List[str]] = {}
@@ -149,228 +165,207 @@ class DCSSGame(GameState, GameActions, UIHandler, OverlayStats):
             raise RuntimeError(f"Connection failed: {e}")
 
     def start_game(self, species_key: str, background_key: str, weapon_key: str = "", game_id: str = "") -> str:
-        """Start a new game, abandoning any stale saves first. Returns initial state."""
+        """Start a character, or preserve and load any existing save."""
+        if self._stop_requested:
+            return "Shutdown requested. No new game started."
         if self._session_ended:
-            return "Session has ended (death/win recorded). Say GAME_OVER to finish."
+            return "Session has ended. Say GAME_OVER to finish."
+        if self._in_game:
+            return "Game already active; no character replaced.\n" + self.get_state_text()
+        return self._open_game(species_key, background_key, weapon_key, game_id)
+
+    def resume_game(self, game_id: str = "") -> str:
+        """Load an existing character; never choose a fresh character by accident."""
+        if self._in_game:
+            raise RuntimeError("A game is already active")
+        return self._open_game("", "", "", game_id, resume_only=True)
+
+    def _open_game(self, species, background, weapon, game_id, *, resume_only=False):
         if not self._connected or not self._ws:
             raise RuntimeError("Not connected to server")
-
-        if self._in_game:
-            self.quit_game()
-
         gid = game_id or self._game_ids[0]
-        startup_msgs = self._ws.start_game(gid, species_key, background_key, weapon_key)
-
-        had_newgame = any(m.get("msg") == "ui-state" and m.get("type") == "newgame-choice"
-                         for m in startup_msgs)
-        if not had_newgame:
-            logger.info("Stale save detected, abandoning...")
-            self._in_game = True
-            self.quit_game()
-            self._attempt += 1
-            self.update_overlay("Clearing stale save, restarting...")
-            time.sleep(0.5)
-            self._ws.recv_messages(timeout=1.0)
-            startup_msgs = self._ws.start_game(gid, species_key, background_key, weapon_key)
-
+        if resume_only:
+            startup_msgs = self._ws.start_game(gid, species, background, weapon, resume_only=True)
+        else:
+            startup_msgs = self._ws.start_game(gid, species, background, weapon)
+        had_newgame = any(m.get("msg") == "ui-push" and m.get("type") == "newgame-choice"
+                          for m in startup_msgs)
+        self._reset_game_state()
+        self._last_start_resumed = not had_newgame
+        self._in_game = True
         for msg in startup_msgs:
             self._process_msg(msg)
-
-        self._in_game = True
-        self._is_dead = False
-        self._messages.clear()
-
         for _ in range(5):
             msgs = self._ws.recv_messages(timeout=1.0)
             for msg in msgs:
                 self._process_msg(msg)
             if not msgs:
                 break
-
+        if not self._in_game or self.hp <= 0:
+            raise RuntimeError("No active living character after startup")
         send_game_started()
+        self.update_overlay("Resumed saved game" if self._last_start_resumed else "New game")
         return self.get_state_text()
 
     def quit_game(self):
-        """Quit current game."""
+        """Explicit destructive quit; not used for ordinary shutdown or retries."""
         if self._in_game and self._ws:
-            self._ws.quit_game()
-            self._in_game = False
+            for msg in self._ws.quit_game():
+                self._process_msg(msg)
 
-    def disconnect(self):
-        """Disconnect from server."""
+    def save_game(self) -> bool:
+        """Save a live character without using the destructive quit command.
+
+        Only the server's saved outcome AND lobby return count as confirmation.
+        A mandatory stat prompt is never answered arbitrarily to force a save.
+        """
+        if not self._in_game:
+            return self._exit_reason == "saved"
+        if not self._ws:
+            return False
+        self._saving = True
+        try:
+            for msg in self._ws.recv_messages(timeout=0.1):
+                self._process_msg(msg)
+            for _ in range(3):
+                if not self._in_game:
+                    return self._exit_reason == "saved"
+                if self._pending_prompt == "stat_increase":
+                    logger.warning("Mandatory stat prompt blocks save; preserving via server disconnect if possible")
+                    return False
+                if not (self._current_menu or self._current_popup or self._pending_prompt
+                        or self._input_mode in (*TARGET_MODES, MODE_NORMAL, MODE_MORE)):
+                    break
+                self._act("key_esc" if self._input_mode != MODE_MORE else " ", timeout=2.0, menu_ok=True)
+            if self._pending_prompt == "stat_increase":
+                return False
+            if not self._in_game:
+                return self._exit_reason == "saved"
+            found, messages = self._ws.save_game()
+            for msg in messages:
+                self._process_msg(msg)
+            return found and self._exit_reason == "saved"
+        finally:
+            self._saving = False
+
+    def disconnect(self, *, save=True):
+        """Close the socket; save by default, never abandon a character."""
         if self._ws:
             try:
-                if self._in_game:
-                    self.quit_game()
-                self._ws.disconnect()
-            except Exception:
-                pass
-        self._connected = False
-        self._in_game = False
+                if save and self._in_game:
+                    if not self.save_game():
+                        logger.warning("Explicit save was not confirmed")
+            finally:
+                try:
+                    self._ws.disconnect()
+                finally:
+                    self._connected = False
+                    self._in_game = False
 
     # --- Internals ---
 
     def _act(self, *keys: str, timeout: float = 5.0, menu_ok: bool = False) -> List[str]:
-        """Send keys, wait for input_mode, return new messages."""
-        if not self._ws or not self._in_game:
-            return ["Not in game"]
+        """Send keys, route every delta, and wait for the real input state."""
+        if self._stop_requested and not self._saving:
+            return ["Shutdown requested; no further gameplay input."]
+        if not self._ws or not self._in_game or self._session_ended or self._is_dead:
+            return ["Not in an active game"]
 
-        NARRATE_INTERVAL = int(os.environ.get("DCSS_NARRATE_INTERVAL", "5"))
-        if NARRATE_INTERVAL > 0 and not menu_ok and self._actions_since_narrate >= NARRATE_INTERVAL:
+        # A late popup/yes-no/stat prompt must be applied BEFORE sending input.
+        for msg in self._ws.recv_messages(timeout=0.05):
+            self._process_msg(msg)
+        if not self._in_game or self._session_ended or self._is_dead:
+            return ["Game has ended"]
+        if not menu_ok and self._pending_prompt:
+            if self._pending_prompt == "stat_increase":
+                return ["[ERROR: Stat increase pending. Call choose_stat('s'), choose_stat('i'), or choose_stat('d').]"]
+            return [f"[ERROR: Prompt pending: {self._pending_prompt}. Read UI and respond first.]"]
+        if not menu_ok and (self._current_menu or self._current_popup):
+            return ["[ERROR: Menu or popup open. Use read_ui(), select_menu_item(), or dismiss().]"]
+        if not menu_ok and self._input_mode in TARGET_MODES:
+            return ["[ERROR: Targeting mode active. Finish targeting or dismiss() first.]"]
+
+        narrate_interval = int(os.environ.get("DCSS_NARRATE_INTERVAL", "5"))
+        if narrate_interval > 0 and not menu_ok and self._actions_since_narrate >= narrate_interval:
             return [f"[ERROR: You must call narrate() before continuing. You've taken {self._actions_since_narrate} actions without narrating for stream viewers.]"]
         if not menu_ok:
             self._actions_since_narrate += 1
 
-        if not menu_ok and self._pending_prompt:
-            if self._pending_prompt == "stat_increase":
-                return ["[ERROR: Stat increase prompt is waiting! Call choose_stat('s'), choose_stat('i'), or choose_stat('d') to pick Strength, Intelligence, or Dexterity.]"]
-            return [f"[ERROR: A prompt is pending: {self._pending_prompt}]"]
-
-        if not menu_ok and self._current_menu:
-            title = self._current_menu.get("title", "a menu")
-            return [f"[ERROR: {title} is still open. Use read_ui() to see it, select_menu_item() to interact, or dismiss() to close it first.]"]
-        if not menu_ok and self._current_popup:
-            return ["[ERROR: A popup is still open. Use read_ui() to see it or dismiss() to close it first.]"]
-
         msg_start = len(self._messages)
-
-        leftover = self._ws.recv_messages(timeout=0.05)
-        for msg in leftover:
-            self._process_msg(msg)
-
         for key in keys:
             self._ws.send_key(key)
+            if self._pending_prompt == "text_input" and len(keys) > 1:
+                time.sleep(0.05)
+        deadline = time.monotonic() + timeout
+        ready = False
 
-        deadline = time.time() + timeout
-        got_input = False
-        got_player = False
-
-        while time.time() < deadline and not self._is_dead:
-            remaining = deadline - time.time()
-            if remaining <= 0:
-                break
-            msgs = self._ws.recv_messages(timeout=min(0.5, remaining))
-
-            if not msgs and remaining < 1.0:
-                logger.warning(f"_act timeout approaching, keys={keys}, got_input={got_input}, got_player={got_player}")
-
-            for msg in msgs:
+        def process_batch(batch):
+            nonlocal ready
+            for msg in batch:
                 self._process_msg(msg)
                 mt = msg.get("msg")
                 if mt == "input_mode":
                     mode = msg.get("mode")
-                    logger.debug(f"input_mode={mode} (keys={keys})")
-                    if mode == 1:
-                        got_input = True
-                    elif mode == 5:
+                    ready = mode in (MODE_COMMAND, MODE_PROMPT, MODE_YESNO, *TARGET_MODES)
+                    if mode == MODE_MORE and not self._current_popup:
                         self._ws.send_key(" ")
-                    elif mode == 7:
-                        recent = self._messages[-5:] if self._messages else []
-                        stat_prompt = any("(S)trength" in m for m in recent)
-                        if stat_prompt:
-                            self._pending_prompt = "stat_increase"
-                            logger.info(f"Stat increase prompt detected (keys={keys})")
-                            got_input = True
-                        else:
-                            logger.info(f"Text input prompt during _act, escaping (keys={keys})")
-                            self._ws.send_key("key_esc")
-                    elif mode == 0:
-                        pass
-                    elif mode == 4:
-                        # Targeting mode — waiting for direction input
-                        # Don't escape, let the caller handle it
-                        logger.debug(f"Targeting mode (mode=4) during _act (keys={keys})")
-                        got_input = True
-                    else:
-                        logger.info(f"Unknown input_mode={mode}, escaping (keys={keys})")
-                        self._ws.send_key("key_esc")
-                elif mt == "player":
-                    got_player = True
-                elif mt == "close":
-                    logger.info(f"Game closed (death). keys={keys}")
-                    self._is_dead = True
-                    self._in_game = False
-                    self._deaths += 1
-                elif mt in ("ui-push", "ui-state"):
-                    ui_type = msg.get("type", "unknown")
-                    logger.info(f"UI popup ({mt}) type={ui_type} during _act (keys={keys})")
-                    self._handle_ui_msg(msg)
-                    got_input = True
-                elif mt == "ui-pop":
-                    self._current_popup = None
-                elif mt in ("menu", "update_menu", "update_menu_items"):
-                    logger.info(f"Menu message ({mt}) tag={msg.get('tag', '?')} during _act (keys={keys})")
-                    self._handle_menu_msg(msg)
-                    got_input = True
-                elif mt in ("close_menu", "close_all_menus"):
-                    self._current_menu = None
-                    self._menu_items = []
+                elif mt in ("ui-push", "menu", "init_input"):
+                    ready = True
+                elif mt in ("game_ended", "go_lobby", "close"):
+                    ready = True
+                # A popup can appear after more mode (e.g. game-over). It is
+                # a real UI state, not itself proof of a death.
 
-            if got_input and got_player:
-                break
-            if got_input:
-                extra = self._ws.recv_messages(timeout=0.1)
-                for msg in extra:
-                    self._process_msg(msg)
-                    mt = msg.get("msg")
-                    if mt == "close":
-                        logger.info(f"Game closed (death) in extra recv. keys={keys}")
-                        self._is_dead = True
-                        self._in_game = False
-                        self._deaths += 1
-                break
-
-        # Fallback death detection from game messages
-        if not self._is_dead and self._messages:
-            for m in self._messages[-5:]:
-                if "You die..." in m:
-                    logger.info(f"Death detected from message text (close msg may be delayed). keys={keys}")
-                    self._is_dead = True
-                    self._in_game = False
-                    self._deaths += 1
+        while time.monotonic() < deadline and self._in_game and not self._is_dead:
+            remaining = deadline - time.monotonic()
+            batch = self._ws.recv_messages(timeout=min(0.5, max(0.01, remaining)))
+            process_batch(batch)
+            if ready:
+                # The ready event and final player/map/menu delta may arrive
+                # in separate frames. Route the trailing batch in the same way.
+                trailing = self._ws.recv_messages(timeout=0.15)
+                process_batch(trailing)
+                if ready or not self._in_game:
                     break
 
-        if not got_input and not self._is_dead:
+        if not ready and self._in_game and not self._is_dead:
             self._consecutive_timeouts += 1
-            logger.warning(f"_act finished without input_mode=1! keys={keys}, timeout={timeout}, consecutive={self._consecutive_timeouts}")
-            if self._consecutive_timeouts >= 3:
-                logger.warning(f"3+ consecutive timeouts — sending recovery escapes + Ctrl+R to resync")
-                for _ in range(3):
-                    self._ws.send_key("key_esc")
-                    time.sleep(0.1)
-                # Ctrl+R forces DCSS to redraw/resend full game state
-                self._ws.send_key("key_ctrl_r")
-                time.sleep(0.3)
-                # Drain all responses and rebuild state
-                for _ in range(5):
-                    recovery_msgs = self._ws.recv_messages(timeout=0.5)
-                    if not recovery_msgs:
-                        break
-                    for msg in recovery_msgs:
-                        self._process_msg(msg)
-                        mt = msg.get("msg")
-                        if mt == "ui-pop":
-                            self._current_popup = None
-                            logger.info("Recovery: dismissed phantom popup")
-                        elif mt in ("close_menu", "close_all_menus"):
-                            self._current_menu = None
-                            self._menu_items = []
-                            logger.info("Recovery: closed phantom menu")
-                        elif mt == "input_mode" and msg.get("mode") == 1:
-                            logger.info("Recovery: got input_mode=1, state resynced")
-                self._consecutive_timeouts = 0
+            logger.warning("Action timed out, keys=%s mode=%s", keys, self._input_mode)
         else:
             self._consecutive_timeouts = 0
 
         new_msgs = self._messages[msg_start:]
-
+        if not ready and self._in_game and not self._is_dead:
+            new_msgs.append("[Action timed out; game state may still be updating.]")
         if any("Unknown command" in m for m in new_msgs):
-            new_msgs.append("[HINT: 'Unknown command' means a key you sent was invalid in this context. Check if you're sending the right arguments.]")
-
+            new_msgs.append("[HINT: Unknown command means a key is invalid in this context.]")
         return new_msgs
 
+    def _reset_ui(self):
+        self._current_menu = None
+        self._menu_items = []
+        self._popup_stack.clear()
+        self._current_popup = None
+        self._pending_prompt = None
+        self._input_mode = None
+
+    def _end_game(self, reason: str):
+        """A 0.35 game_ended reason, not a generic close, determines outcome."""
+        self._exit_reason = reason
+        self._in_game = False
+        self._session_ended = True
+        if reason == "dead":
+            self._is_dead = True
+            if not self._outcome_counted:
+                self._deaths += 1
+                self._outcome_counted = True
+        elif reason == "won" and not self._outcome_counted:
+            self._wins += 1
+            self._outcome_counted = True
+        self._reset_ui()
+
     def _process_msg(self, msg: dict):
-        """Route a message to the appropriate handler."""
+        """Single routing path for all WebTiles state deltas."""
         mt = msg.get("msg")
         if mt == "player":
             self._update_player(msg)
@@ -378,6 +373,40 @@ class DCSSGame(GameState, GameActions, UIHandler, OverlayStats):
             self._update_map(msg)
         elif mt == "msgs":
             self._update_messages(msg)
+            if self._input_mode == MODE_PROMPT and any(
+                "(S)trength" in m or "Uppercase letters" in m for m in self._messages[-5:]
+            ):
+                self._pending_prompt = "stat_increase"
+        elif mt in ("menu", "update_menu", "update_menu_items"):
+            self._handle_menu_msg(msg)
+        elif mt == "close_menu":
+            self._current_menu = None
+            self._menu_items = []
+        elif mt == "close_all_menus":
+            self._reset_ui()
+        elif mt in ("ui-push", "ui-state", "ui-pop"):
+            self._handle_ui_msg(msg)
+        elif mt == "input_mode":
+            self._input_mode = msg.get("mode")
+            if self._input_mode == MODE_PROMPT:
+                recent = self._messages[-1:]
+                self._pending_prompt = ("stat_increase" if any(
+                    "(S)trength" in m or "Uppercase letters" in m for m in recent
+                ) else (None if self._current_menu or self._current_popup else "text_input"))
+            elif self._input_mode == MODE_YESNO:
+                self._pending_prompt = "yes_no"
+            elif self._input_mode in (MODE_COMMAND, MODE_NORMAL, *TARGET_MODES):
+                self._pending_prompt = None
+        elif mt == "init_input":
+            if self._pending_prompt != "stat_increase":
+                self._pending_prompt = "text_input"
+        elif mt == "close_input":
+            self._pending_prompt = None
+        elif mt == "game_ended":
+            self._end_game(msg.get("reason") or "unknown")
+        elif mt in ("go_lobby", "close") and self._in_game:
+            # A lobby return or transport closure is NOT a death.
+            self._end_game(self._exit_reason or "unknown")
 
     def _update_player(self, msg: Dict[str, Any]):
         field_map = {
@@ -405,29 +434,26 @@ class DCSSGame(GameState, GameActions, UIHandler, OverlayStats):
             "sh_mod": "_sh_mod",
             "doom": "_doom",
             "lives": "_lives",
-            "deaths": "_deaths",
+            "deaths": "_character_deaths",
         }
         for json_key, attr in field_map.items():
             if json_key in msg:
-                old_val = getattr(self, attr, None)
                 setattr(self, attr, msg[json_key])
-                # Clear stale map data on floor change
-                if json_key in ("place", "depth") and msg[json_key] != old_val:
-                    self._monsters.clear()
-                    if hasattr(self, '_items'):
-                        self._items.clear()
-                    logger.debug(f"Floor changed ({json_key}: {old_val} → {msg[json_key]}), cleared monsters/items")
         if "pos" in msg:
             pos = msg["pos"]
             if isinstance(pos, dict):
                 self._position = (pos.get("x", 0), pos.get("y", 0))
         if "inv" in msg:
+            # 0.35 inv is incremental; an empty slot is explicitly quantity 0 /
+            # OBJ_UNASSIGNED (100), not necessarily JSON null.
             for slot_str, item_data in msg["inv"].items():
                 slot = int(slot_str)
-                if item_data:
-                    self._inventory[slot] = item_data
-                else:
+                if not 0 <= slot < INVENTORY_LIMIT:
+                    continue
+                if item_data is None or item_data.get("quantity") == 0 or item_data.get("base_type") == 100:
                     self._inventory.pop(slot, None)
+                elif item_data:
+                    self._inventory.setdefault(slot, {}).update(item_data)
         if "status" in msg:
             self._status_effects = []
             for s in msg["status"]:
@@ -438,57 +464,84 @@ class DCSSGame(GameState, GameActions, UIHandler, OverlayStats):
                     effect["text"] = s["text"]
                 if "desc" in s:
                     effect["desc"] = s["desc"]
+                if "col" in s:
+                    effect["col"] = s["col"]
+                # DCSS 0.35 status.cc distinguishes carrying the Orb
+                # (light magenta, 13 in the default palette) from proximity
+                # to it (magenta, 5); a resumed character lacks pickup history.
+                if s.get("light") == "Orb" and s.get("col") == 13:
+                    self._has_orb = True
                 if effect:
                     self._status_effects.append(effect)
 
     def _update_map(self, msg: Dict[str, Any]):
-        cells = msg.get("cells", [])
-        if not cells:
-            return
+        """Apply map.clear and sparse cell/monster/tile deltas (tileweb.cc)."""
+        if msg.get("clear"):
+            self._map_cells.clear()
+            self._tile_fg.clear()
+            self._tile_bg.clear()
+            self._cell_features.clear()
+            self._cell_overlays.clear()
+            self._monsters.clear()
+            self._monster_info.clear()
+        # Keep ID metadata through the entire frame, including removals and moves.
+        overlay_keys = ("silenced", "sanctuary", "halo", "liquefied",
+                        "orb_glow", "quad_glow", "disjunct", "awakened_forest",
+                        "blasphemy", "highlighted_summoner")
         cur_x, cur_y = None, None
-        for cell in cells:
-            if "x" in cell: cur_x = cell["x"]
-            if "y" in cell: cur_y = cell["y"]
-            if cur_x is not None and cur_y is not None:
-                if "g" in cell:
-                    self._map_cells[(cur_x, cur_y)] = cell["g"]
-                if "f" in cell:
-                    self._cell_features[(cur_x, cur_y)] = cell["f"]
-                # Store cell overlays (silenced, sanctuary, halo, etc.)
-                overlay_keys = ("silenced", "sanctuary", "halo", "liquefied",
-                                "orb_glow", "quad_glow", "disjunct", "awakened_forest",
-                                "blasphemy", "highlighted_summoner")
-                overlays = {}
-                for ok in overlay_keys:
-                    if ok in cell:
-                        overlays[ok] = cell[ok]
-                if overlays:
-                    self._cell_overlays[(cur_x, cur_y)] = overlays
-                elif (cur_x, cur_y) in self._cell_overlays:
-                    # Clear overlays if cell updated without them
-                    del self._cell_overlays[(cur_x, cur_y)]
-                # Store fg tile flags for behavior/status decoding
-                if "fg" in cell:
-                    fg = cell["fg"]
-                    if isinstance(fg, list):
-                        # [lo, hi] split for 64-bit values
-                        self._tile_fg[(cur_x, cur_y)] = (fg[1] << 32) | (fg[0] & 0xFFFFFFFF)
+        for cell in msg.get("cells", []):
+            if "x" in cell:
+                cur_x = cell["x"]
+            if "y" in cell:
+                cur_y = cell["y"]
+            if cur_x is None or cur_y is None:
+                continue
+            pos = (cur_x, cur_y)
+            cur_x += 1
+            if "g" in cell:
+                self._map_cells[pos] = cell["g"]
+            if "f" in cell:
+                self._cell_features[pos] = cell["f"]
+            tile = cell.get("t") or {}
+            # Tile fields are nested, independently sparse. Missing != false.
+            if "fg" in tile:
+                self._tile_fg[pos] = tile_flags(tile["fg"])
+            if "bg" in tile:
+                self._tile_bg[pos] = tile_flags(tile["bg"])
+            if any(k in tile for k in overlay_keys):
+                overlays = self._cell_overlays.setdefault(pos, {})
+                for key in overlay_keys:
+                    if key in tile:
+                        if tile[key]:
+                            overlays[key] = tile[key]
+                        else:
+                            overlays.pop(key, None)
+                if not overlays:
+                    self._cell_overlays.pop(pos, None)
+            if "mon" in cell:
+                delta = cell["mon"]
+                if delta is None:
+                    self._monsters.pop(pos, None)
+                elif isinstance(delta, dict):
+                    old = self._monsters.get(pos, {})
+                    mid = delta.get("id", old.get("id"))
+                    if mid:
+                        data = self._monster_info.setdefault(mid, {})
+                        data.update(delta)
+                        # Same ID at a new position, never copy another monster
+                        # that happened to occupy this cell previously.
+                        for old_pos, old_mon in list(self._monsters.items()):
+                            if old_pos != pos and old_mon.get("id") == mid:
+                                del self._monsters[old_pos]
                     else:
-                        self._tile_fg[(cur_x, cur_y)] = fg
-                if "mon" in cell:
-                    if cell["mon"]:
-                        mon_data = cell["mon"]
-                        mon_id = mon_data.get("id")
-                        if "name" in mon_data and mon_id is not None:
-                            self._monster_names[mon_id] = mon_data["name"]
-                        existing = self._monsters.get((cur_x, cur_y), {})
-                        existing.update(mon_data)
-                        if "name" not in existing and mon_id in self._monster_names:
-                            existing["name"] = self._monster_names[mon_id]
-                        self._monsters[(cur_x, cur_y)] = existing
-                    elif (cur_x, cur_y) in self._monsters:
-                        del self._monsters[(cur_x, cur_y)]
-                cur_x += 1
+                        data = dict(old) if not old.get("id") else {}
+                        data.update(delta)
+                    self._monsters[pos] = data
+        # A removed monster's metadata may be needed later in the same frame
+        # but must not linger into the next level or an unrelated monster.
+        active = {m.get("id") for m in self._monsters.values() if m.get("id")}
+        self._monster_info = {mid: data for mid, data in self._monster_info.items()
+                              if mid in active}
 
     def _update_messages(self, msg: Dict[str, Any]):
         for m in msg.get("messages", []):
@@ -497,6 +550,8 @@ class DCSSGame(GameState, GameActions, UIHandler, OverlayStats):
                 clean = re.sub(r'<[^>]+>', '', text).strip()
                 if clean:
                     self._messages.append(clean)
+                    if clean == "You pick up the Orb of Zot!":
+                        self._has_orb = True
         if len(self._messages) > 200:
             self._messages = self._messages[-100:]
 

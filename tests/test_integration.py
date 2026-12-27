@@ -33,7 +33,7 @@ def dcss():
 @pytest.fixture
 def game(dcss):
     """A DCSSGame with a MiBe game already started."""
-    dcss.start_game(species_key="b", background_key="f", weapon_key="b")
+    dcss.start_game(species_key="b", background_key="j", weapon_key="b")
     yield dcss
 
 
@@ -66,7 +66,7 @@ class TestStartGame:
         assert game.is_dead is False
 
     def test_start_game_returns_state_text(self, dcss):
-        result = dcss.start_game(species_key="b", background_key="f", weapon_key="b")
+        result = dcss.start_game(species_key="b", background_key="j", weapon_key="b")
         assert isinstance(result, str)
         assert len(result) > 0
 
@@ -215,7 +215,7 @@ class TestQuit:
         # First session: connect and start game
         g1 = DCSSGame()
         g1.connect("ws://localhost:8080/socket", name, name + "pw")
-        g1.start_game(species_key="b", background_key="f", weapon_key="b")
+        g1.start_game(species_key="b", background_key="j", weapon_key="b")
         assert g1._in_game is True
         assert g1.turn >= 0
         g1.disconnect()

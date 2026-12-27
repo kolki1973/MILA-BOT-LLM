@@ -124,8 +124,8 @@ async def _handle_sse(reader, writer):
         writer.close()
 
 
-async def start_server(port: int = 8889) -> asyncio.AbstractServer:
+async def start_server(port: int = 8889, host: str = "127.0.0.1") -> asyncio.AbstractServer:
     """Start the SSE server. Returns the server handle."""
-    server = await asyncio.start_server(_handle_sse, "0.0.0.0", port)
+    server = await asyncio.start_server(_handle_sse, host, port)
     logger.info(f"Overlay SSE server listening on :{port}")
     return server

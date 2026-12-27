@@ -10,6 +10,7 @@ from typing import Any, Dict, List, Callable
 from pydantic import BaseModel, Field
 
 from dcss_ai.game import DCSSGame
+from dcss_ai.game.protocol import SPECIES_CHOICES, BACKGROUND_CHOICES, SLOT_DESCRIPTION, item_letter
 from dcss_ai.providers.base import write_monologue
 
 
@@ -22,18 +23,18 @@ class DirectionParams(BaseModel):
     direction: str = Field(description="Direction: n/s/e/w/ne/nw/se/sw")
 
 class SlotParams(BaseModel):
-    key: str = Field(description="Inventory slot letter (a-z)")
+    key: str = Field(description=SLOT_DESCRIPTION)
 
 class SlotDirectionParams(BaseModel):
-    key: str = Field(description="Inventory slot letter (a-z)")
+    key: str = Field(description=SLOT_DESCRIPTION)
     direction: str = Field(description="Direction: n/s/e/w/ne/nw/se/sw")
 
 class SlotOptionalDirectionParams(BaseModel):
-    key: str = Field(description="Inventory slot letter (a-z)")
+    key: str = Field(description=SLOT_DESCRIPTION)
     direction: str = Field(default="", description="Direction: n/s/e/w/ne/nw/se/sw (optional)")
 
 class OptionalSlotParams(BaseModel):
-    key: str = Field(default="", description="Inventory slot letter (a-z), optional if only one worn")
+    key: str = Field(default="", description=SLOT_DESCRIPTION)
 
 class SpellParams(BaseModel):
     key: str = Field(description="Spell slot letter")
@@ -43,21 +44,8 @@ class OverlayParams(BaseModel):
     thought: str = Field(default="", description="Brief one-liner about what you're thinking (shown to stream viewers)")
 
 class StartGameParams(BaseModel):
-    species_key: str = Field(default="b", description=(
-        "Species key (0.34): a=Gnoll, b=Minotaur, c=Merfolk, d=Gargoyle, "
-        "e=Mountain Dwarf, f=Draconian, g=Troll, h=Deep Elf, i=Armataur, "
-        "j=Human, k=Kobold, l=Revenant, m=Demonspawn, n=Djinni, o=Spriggan, "
-        "p=Tengu, q=Oni, r=Barachi, s=Coglin, t=Vine Stalker, u=Poltergeist, "
-        "v=Demigod, w=Formicid, x=Naga, y=Octopode, z=Felid, A=Mummy"
-    ))
-    background_key: str = Field(default="f", description=(
-        "Background key (0.34): a=Fighter, b=Gladiator, c=Monk, d=Hunter, "
-        "e=Brigand, f=Berserker, g=Cinder Acolyte, h=Chaos Knight, "
-        "i=Artificer, j=Shapeshifter, k=Wanderer, l=Delver, m=Warper, "
-        "n=Hexslinger, o=Enchanter, p=Reaver, q=Hedge Wizard, r=Conjurer, "
-        "s=Summoner, t=Necromancer, u=Forgewright, v=Fire Elementalist, "
-        "w=Ice Elementalist, x=Air Elementalist, y=Earth Elementalist, z=Alchemist"
-    ))
+    species_key: str = Field(default="b", description=SPECIES_CHOICES)
+    background_key: str = Field(default="j", description=BACKGROUND_CHOICES)
     weapon_key: str = Field(default="", description="Weapon key if prompted (a/b/etc, leave empty for auto)")
 
 
@@ -123,67 +111,34 @@ def _make_handler(dcss: DCSSGame, method_name: str, param_model: type, *args, **
 
 
 def _use_item_handler(dcss: DCSSGame, key: str) -> str:
-    """Smart item handler that routes to the appropriate action based on item type.
+    """Use the exact 0.35 inventory reference; category letters may overlap."""
+    resolved = dcss.resolve_item(key)
+    if not resolved:
+        return f"No item with inventory reference {key!r}."
+    index, item = resolved
+    letter = item_letter(index, item)
+    base_type = item.get("base_type")
+    if item.get("useless"):
+        return f"{item.get('name', 'Item')} is currently unusable."
+    if base_type in (0, 9):
+        return dcss.wield(letter)
+    if base_type == 2:
+        return dcss.wear(letter)
+    if base_type == 7:
+        return dcss.quaff(letter)
+    if base_type == 5:
+        return dcss.read_scroll(letter)
+    if base_type == 6:
+        return dcss.put_on_jewelry(letter)
+    if base_type == 3:
+        return dcss.zap_wand(key)
+    if base_type in (11, 18):
+        return dcss.evoke(letter)
+    return f"Can't use {item.get('name', 'item')} directly (type {base_type})."
 
-    Uses base_type from raw DCSS inventory data for reliable type detection.
-    DCSS base_type: 0=weapon, 1=missile, 2=armour, 3=wand, 5=scroll,
-                    6=jewellery, 7=potion, 8=book, 9=staff, 10=orb, 11=misc
-    """
-    try:
-        # Convert slot letter to numeric index
-        if len(key) == 1 and key.islower():
-            slot_idx = ord(key) - ord('a')
-        elif len(key) == 1 and key.isupper():
-            slot_idx = ord(key) - ord('A') + 26
-        else:
-            return f"Invalid slot key '{key}'."
 
-        # Get raw inventory data (has base_type)
-        raw_item = dcss._inventory.get(slot_idx)
-        if not raw_item:
-            return f"No item in slot {key}."
-
-        item_name = raw_item.get("name", "unknown")
-        base_type = raw_item.get("base_type")
-        equipped = raw_item.get("equipped")
-
-        # Route by base_type (reliable)
-        if base_type == 0:  # weapon
-            return dcss.wield(key)
-        elif base_type == 9:  # staff (wieldable)
-            return dcss.wield(key)
-        elif base_type == 2:  # armour
-            if equipped:
-                return f"{item_name} is already equipped. Use unequip('{key}') to take it off."
-            return dcss.wear(key)
-        elif base_type == 7:  # potion
-            return dcss.quaff(key)
-        elif base_type == 5:  # scroll
-            return dcss.read_scroll(key)
-        elif base_type == 6:  # jewellery
-            if equipped:
-                return f"{item_name} is already equipped. Use unequip('{key}') to remove it."
-            return dcss.put_on_jewelry(key)
-        elif base_type == 3:  # wand
-            return dcss.evoke(key)
-        elif base_type == 11:  # misc evocable
-            return dcss.evoke(key)
-        elif base_type is not None:
-            return f"Can't use {item_name} (type {base_type}) directly. Try examine('{key}') for details."
-
-        # Fallback: name-based detection if base_type missing
-        name_lower = item_name.lower()
-        if "potion" in name_lower:
-            return dcss.quaff(key)
-        elif "scroll" in name_lower:
-            return dcss.read_scroll(key)
-        elif "wand" in name_lower:
-            return dcss.evoke(key)
-
-        return f"Unknown item type '{item_name}' - use examine('{key}') for details."
-
-    except Exception as e:
-        return f"Error using item: {str(e)}"
+def _format_item_result(result):
+    return "\n".join(result) if isinstance(result, list) and result else ("Done." if isinstance(result, list) else str(result))
 
 
 def _navigate(dcss: DCSSGame, target: str) -> str:
@@ -282,7 +237,7 @@ def build_tools(dcss: DCSSGame, knowledge_base=None) -> List[Dict[str, Any]]:
         "parameters": {
             "type": "object",
             "properties": {
-                "key": {"type": "string", "description": "Inventory slot letter (a-z)"}
+                "key": {"type": "string", "description": SLOT_DESCRIPTION}
             },
             "required": ["key"]
         },
@@ -336,7 +291,7 @@ def build_tools(dcss: DCSSGame, knowledge_base=None) -> List[Dict[str, Any]]:
 
     tools.append({
         "name": "auto_fight",
-        "description": "Auto-fight nearest enemy (Tab). Blocked at low HP as Berserker - use attack() instead.",
+        "description": "Auto-fight nearest enemy (Tab). The game may refuse at low HP; consider healing or a safe retreat. For a deliberate adjacent melee strike use move(direction).",
         "parameters": {
             "type": "object",
             "properties": {},
@@ -397,7 +352,7 @@ def build_tools(dcss: DCSSGame, knowledge_base=None) -> List[Dict[str, Any]]:
 
     tools.append({
         "name": "go_upstairs",
-        "description": "Ascend to the previous floor. If not standing on stairs, auto-travels to the nearest upstairs first. May be interrupted by enemies.",
+        "description": "Ascend to the previous floor. Never use on D:1 without the Orb. If not standing on stairs, auto-travels to the nearest upstairs first. May be interrupted by enemies.",
         "parameters": {
             "type": "object",
             "properties": {},
@@ -408,7 +363,7 @@ def build_tools(dcss: DCSSGame, knowledge_base=None) -> List[Dict[str, Any]]:
 
     tools.append({
         "name": "go_downstairs",
-        "description": "Descend to the next floor. If not standing on stairs, auto-travels to the nearest downstairs first. May be interrupted by enemies.",
+        "description": "Descend to the next floor once exploration is confirmed complete or retreat demands it. If not standing on stairs, auto-travels to the nearest downstairs first. May be interrupted by enemies.",
         "parameters": {
             "type": "object",
             "properties": {},
@@ -433,24 +388,24 @@ def build_tools(dcss: DCSSGame, knowledge_base=None) -> List[Dict[str, Any]]:
 
     tools.append({
         "name": "use_item",
-        "description": "Use an item from inventory by slot letter. Automatically determines the appropriate action: wield weapons, wear armour, quaff potions, read scrolls, evoke misc items, put on jewelry, remove jewelry, or take off armour.",
+        "description": "Use an item from inventory by exact reference (gear letter or consumable:<letter>). Automatically determines the appropriate action: wield weapons, wear armour, quaff potions, read scrolls, evoke misc items, put on jewelry, remove jewelry, or take off armour.",
         "parameters": {
             "type": "object",
             "properties": {
-                "key": {"type": "string", "description": "Inventory slot letter (a-z)"}
+                "key": {"type": "string", "description": SLOT_DESCRIPTION}
             },
             "required": ["key"]
         },
-        "handler": lambda params: _use_item_handler(dcss, params["key"])
+        "handler": lambda params: _format_item_result(_use_item_handler(dcss, params["key"]))
     })
 
     tools.append({
         "name": "drop_item",
-        "description": "Drop an item by inventory slot letter.",
+        "description": "Drop a gear item by inventory letter; consumables use a separate menu category.",
         "parameters": {
             "type": "object",
             "properties": {
-                "key": {"type": "string", "description": "Inventory slot letter (a-z)"}
+                "key": {"type": "string", "description": SLOT_DESCRIPTION}
             },
             "required": ["key"]
         },
@@ -460,46 +415,41 @@ def build_tools(dcss: DCSSGame, knowledge_base=None) -> List[Dict[str, Any]]:
 
     def _unequip_handler(params_dict):
         key = params_dict.get("key", "")
-        if len(key) == 1 and key.islower():
-            slot_idx = ord(key) - ord('a')
-        elif len(key) == 1 and key.isupper():
-            slot_idx = ord(key) - ord('A') + 26
-        else:
-            return f"Invalid slot key '{key}'."
-        raw_item = dcss._inventory.get(slot_idx)
-        if not raw_item:
-            return f"No item in slot {key}."
-        if not raw_item.get("equipped"):
-            return f"{raw_item.get('name', 'Item')} is not equipped."
-        base_type = raw_item.get("base_type")
-        if base_type == 2:  # armour
-            return dcss.take_off_armour(key)
-        elif base_type == 6:  # jewellery
-            return dcss.remove_jewelry(key)
-        elif base_type in (0, 9):  # weapon/staff - unwield by wielding bare hands
-            return dcss.wield("-")  # '-' for bare hands
-        return f"Can't unequip {raw_item.get('name', 'item')}."
-
+        resolved = dcss.resolve_item(key)
+        if not resolved:
+            return f"No item with inventory reference {key!r}."
+        index, item = resolved
+        letter = item_letter(index, item)
+        base_type = item.get("base_type")
+        # For armour/jewellery the player delta does not expose a general
+        # equipped boolean. Let the server validate the removal command.
+        if base_type == 2:
+            return dcss.take_off_armour(letter)
+        if base_type == 6:
+            return dcss.remove_jewelry(letter)
+        if base_type in (0, 9) and index == dcss._weapon_index:
+            return dcss.wield("-")
+        return f"Can't unequip {item.get('name', 'item')}."
     tools.append({
         "name": "unequip",
         "description": "Take off or unwield an equipped item by slot letter. Use when swapping gear.",
         "parameters": {
             "type": "object",
             "properties": {
-                "key": {"type": "string", "description": "Inventory slot letter (a-z)"}
+                "key": {"type": "string", "description": SLOT_DESCRIPTION}
             },
             "required": ["key"]
         },
-        "handler": _unequip_handler
+        "handler": lambda params: _format_item_result(_unequip_handler(params))
     })
 
     tools.append({
         "name": "zap_wand",
-        "description": "Zap a wand by inventory slot letter, optionally in a direction.",
+        "description": "Zap a wand by exact inventory reference, optionally in a direction.",
         "parameters": {
             "type": "object",
             "properties": {
-                "key": {"type": "string", "description": "Inventory slot letter (a-z)"},
+                "key": {"type": "string", "description": SLOT_DESCRIPTION},
                 "direction": {"type": "string", "description": "Direction: n/s/e/w/ne/nw/se/sw (optional)", "default": ""}
             },
             "required": ["key"]
@@ -514,7 +464,7 @@ def build_tools(dcss: DCSSGame, knowledge_base=None) -> List[Dict[str, Any]]:
         "parameters": {
             "type": "object",
             "properties": {
-                "key": {"type": "string", "description": "Inventory slot letter (a-z)"},
+                "key": {"type": "string", "description": SLOT_DESCRIPTION},
                 "direction": {"type": "string", "description": "Direction: n/s/e/w/ne/nw/se/sw"}
             },
             "required": ["key", "direction"]
@@ -570,11 +520,11 @@ def build_tools(dcss: DCSSGame, knowledge_base=None) -> List[Dict[str, Any]]:
 
     tools.append({
         "name": "respond",
-        "description": "Respond to a game prompt. action: 'yes' (confirm), 'no' (deny), or 'escape' (cancel).",
+        "description": "Respond to a game prompt or targeting: yes, no, escape, confirm (Enter), or n/s/e/w/ne/nw/se/sw while targeting.",
         "parameters": {
             "type": "object",
             "properties": {
-                "action": {"type": "string", "description": "yes / no / escape"}
+                "action": {"type": "string", "description": "yes / no / escape / confirm / direction while targeting"}
             },
             "required": ["action"]
         },
@@ -648,7 +598,7 @@ def build_tools(dcss: DCSSGame, knowledge_base=None) -> List[Dict[str, Any]]:
             "properties": {},
             "required": []
         },
-        "handler": lambda params: (dcss.new_attempt(), f"Attempt #{dcss._attempt} started.")[1]
+        "handler": lambda params: ("Game already active; continue playing." if dcss._in_game else (dcss.new_attempt(), f"Attempt #{dcss._attempt} started.")[1])
     })
 
     tools.append({
@@ -717,25 +667,12 @@ def build_tools(dcss: DCSSGame, knowledge_base=None) -> List[Dict[str, Any]]:
 
     tools.append({
         "name": "start_game",
-        "description": "Start a new DCSS game. Default: Minotaur Berserker (species=b, bg=f, weapon=b). Abandons any existing save first.",
+        "description": "Start a new DCSS game. Default: Minotaur Berserker (species=b, bg=j, weapon selected automatically if omitted). Loads an existing save if present; never replaces an active character.",
         "parameters": {
             "type": "object",
             "properties": {
-                "species_key": {"type": "string", "description": (
-                    "Species key (0.34): a=Gnoll, b=Minotaur, c=Merfolk, d=Gargoyle, "
-                    "e=Mountain Dwarf, f=Draconian, g=Troll, h=Deep Elf, i=Armataur, "
-                    "j=Human, k=Kobold, l=Revenant, m=Demonspawn, n=Djinni, o=Spriggan, "
-                    "p=Tengu, q=Oni, r=Barachi, s=Coglin, t=Vine Stalker, u=Poltergeist, "
-                    "v=Demigod, w=Formicid, x=Naga, y=Octopode, z=Felid, A=Mummy"
-                ), "default": "b"},
-                "background_key": {"type": "string", "description": (
-                    "Background key (0.34): a=Fighter, b=Gladiator, c=Monk, d=Hunter, "
-                    "e=Brigand, f=Berserker, g=Cinder Acolyte, h=Chaos Knight, "
-                    "i=Artificer, j=Shapeshifter, k=Wanderer, l=Delver, m=Warper, "
-                    "n=Hexslinger, o=Enchanter, p=Reaver, q=Hedge Wizard, r=Conjurer, "
-                    "s=Summoner, t=Necromancer, u=Forgewright, v=Fire Elementalist, "
-                    "w=Ice Elementalist, x=Air Elementalist, y=Earth Elementalist, z=Alchemist"
-                ), "default": "f"},
+                "species_key": {"type": "string", "description": SPECIES_CHOICES, "default": "b"},
+                "background_key": {"type": "string", "description": BACKGROUND_CHOICES, "default": "j"},
                 "weapon_key": {"type": "string", "description": "Weapon key if prompted (a/b/etc, leave empty for auto)", "default": ""}
             },
             "required": []

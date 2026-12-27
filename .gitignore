@@ -133,3 +133,19 @@ dmypy.json
 .DS_Store
 .vscode/
 .idea/
+# MILA local runtime (never publish saves, account data, models or experience)
+/runtime/
+/webtiles/
+/ollama/
+/saves/
+/logs/
+/experience/
+/feedback.jsonl
+*.db3
+*.db3-*
+*.sqlite*
+*.jsonl
+*.sav
+*.cs
+*.gguf
+/release-staging.*/

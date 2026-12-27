@@ -40,7 +40,7 @@ class TestMockProvider:
         script = [
             {"name": "new_attempt", "args": {}},
             {"name": "start_game", "args": {
-                "species_key": "b", "background_key": "f", "weapon_key": "b"
+                "species_key": "b", "background_key": "j", "weapon_key": "b"
             }},
             {"stop": True},
             {"name": "auto_explore", "args": {}},
@@ -85,7 +85,7 @@ class TestMockProvider:
         script = [
             {"name": "new_attempt", "args": {}},
             {"name": "start_game", "args": {
-                "species_key": "b", "background_key": "f", "weapon_key": "b"
+                "species_key": "b", "background_key": "j", "weapon_key": "b"
             }},
             {"name": "get_landmarks", "args": {}},
             {"name": "read_notes", "args": {}},
@@ -114,7 +114,7 @@ class TestMockProvider:
         script = [
             {"name": "new_attempt", "args": {}},
             {"name": "start_game", "args": {
-                "species_key": "b", "background_key": "f", "weapon_key": "b"
+                "species_key": "b", "background_key": "j", "weapon_key": "b"
             }},
             {"name": "wait_turn", "args": {}},
             {"name": "move", "args": {"direction": "n"}},
@@ -180,7 +180,7 @@ class TestMockProvider:
         script = [
             {"name": "new_attempt", "args": {}},
             {"name": "start_game", "args": {
-                "species_key": "b", "background_key": "f", "weapon_key": "b"
+                "species_key": "b", "background_key": "j", "weapon_key": "b"
             }},
             {"name": "read_ui", "args": {}},  # no menu open
             {"stop": True},

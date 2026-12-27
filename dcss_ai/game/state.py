@@ -2,6 +2,7 @@
 from typing import List, Dict, Tuple, Any
 
 from .utils import _strip_formatting
+from .protocol import inventory_ref, BG_NOT_VISIBLE, TARGET_MODES, TERRAIN_NAMES
 
 
 class GameState:
@@ -70,20 +71,22 @@ class GameState:
             pos = self._position
         return self._cell_overlays.get(pos, {})
 
+    def resolve_item(self, reference: str) -> tuple[int, dict] | None:
+        """Resolve the unambiguous exact reference printed in bot state."""
+        for index, data in self._inventory.items():
+            if inventory_ref(index, data) == reference and data.get("quantity", 1) > 0:
+                return index, data
+        return None
+
     def get_inventory(self) -> List[Dict[str, Any]]:
         items = []
         for slot, data in sorted(self._inventory.items()):
-            if slot >= 52:  # virtual slots (quiver etc) — skip
-                continue
+            ref = inventory_ref(slot, data)
             name = data.get("name", "")
-            if not name or name == "?":
+            if not ref or not name or name == "?" or data.get("quantity", 1) <= 0:
                 continue
-            item = {
-                "slot": chr(ord('a') + slot) if slot < 26 else chr(ord('A') + slot - 26),
-                "name": name,
-                "quantity": data.get("quantity", 1),
-            }
-            # Mark equipped items
+            item = {"slot": ref, "name": _strip_formatting(name),
+                    "quantity": data.get("quantity", 1)}
             if slot == self._weapon_index:
                 item["equipped"] = "weapon"
             elif slot == self._offhand_index:
@@ -112,88 +115,69 @@ class GameState:
             lines.append(line)
         return "\n".join(lines)
 
+    def _terrain_name(self, pos: tuple) -> str:
+        # The glyph may be an item, monster, or player; feature f is terrain.
+        # Do not mistake the Dungeon exit or one-way hatch for normal stairs.
+        if pos in self._cell_features:
+            return TERRAIN_NAMES.get(self._cell_features[pos], "other feature")
+        return {"#": "wall", ".": "floor", "+": "door", "'": "open door",
+                "_": "altar", "~": "water", "≈": "deep water",
+                " ": "unseen"}.get(self._map_cells.get(pos, " "), "unknown")
+
     def get_landmarks(self) -> str:
-        LANDMARKS = {'>': 'downstairs', '<': 'upstairs', '_': 'altar', '+': 'door'}
+        symbols = {"downstairs": ">", "upstairs": "<", "altar": "_",
+                   "door": "+", "escape hatch down": ">", "escape hatch up": "<",
+                   "dungeon exit": "<", "sealed upstairs": "<", "sealed downstairs": ">"}
         px, py = self._position
         found = []
-        for (x, y), glyph in self._map_cells.items():
-            if glyph in LANDMARKS:
-                dx, dy = x - px, y - py
-                dist = max(abs(dx), abs(dy))
-                direction = ""
-                if dy < 0: direction += "N"
-                elif dy > 0: direction += "S"
-                if dx > 0: direction += "E"
-                elif dx < 0: direction += "W"
-                found.append({"type": LANDMARKS[glyph], "glyph": glyph, "direction": direction or "here", "distance": dist, "x": dx, "y": dy})
-        type_order = {'downstairs': 0, 'upstairs': 1, 'altar': 2, 'door': 3}
-        found.sort(key=lambda f: (type_order.get(f['type'], 9), f['distance']))
+        for pos in set(self._map_cells) | set(self._cell_features):
+            kind = self._terrain_name(pos)
+            if kind not in symbols:
+                continue
+            x, y = pos
+            dx, dy = x - px, y - py
+            dist = max(abs(dx), abs(dy))
+            direction = ("N" if dy < 0 else "S" if dy > 0 else "") + ("E" if dx > 0 else "W" if dx < 0 else "")
+            found.append((kind, dist, direction or "here", dx, dy))
+        order = {"downstairs": 0, "upstairs": 1, "altar": 2, "door": 9}
+        found.sort(key=lambda f: (order.get(f[0], 3), f[1], f[3], f[4]))
         if not found:
             return "No landmarks discovered yet."
-        non_doors = [f for f in found if f['type'] != 'door']
-        results = non_doors if non_doors else found[:10]
-        lines = []
-        for f in results:
-            lines.append(f"{f['type']} ({f['glyph']}) \u2014 {f['direction']}, {f['distance']} tiles away (dx={f['x']}, dy={f['y']})")
-        return "\n".join(lines)
-
-    WALKABLE_GLYPHS = frozenset('.+\'><_#@')  # # can be walkable in some cases but we exclude it below
+        selected = [f for f in found if f[0] != "door"] or found[:10]
+        return "\n".join(f"{kind} ({symbols[kind]}) — {direction}, {dist} tiles away (dx={dx}, dy={dy})"
+                         for kind, dist, direction, dx, dy in selected)
 
     def path_toward(self, target: str = "upstairs") -> str:
-        """BFS pathfind to nearest landmark of given type. Returns next move direction or error.
-        
-        target: 'upstairs', 'downstairs', 'altar'
-        """
+        """BFS to a confirmed normal stair/altar, never to the Dungeon exit."""
         from collections import deque
-
-        LANDMARK_GLYPHS = {'upstairs': '<', 'downstairs': '>', 'altar': '_'}
-        target_glyph = LANDMARK_GLYPHS.get(target)
-        if not target_glyph:
+        if target not in ("upstairs", "downstairs", "altar"):
             return f"Unknown target '{target}'. Use: upstairs, downstairs, altar"
-
         px, py = self._position
-        if not self._map_cells:
+        if not self._map_cells and not self._cell_features:
             return "No map data available"
-
-        # Find all target positions
-        targets = set()
-        for (x, y), g in self._map_cells.items():
-            if g == target_glyph:
-                targets.add((x, y))
+        targets = {pos for pos in set(self._map_cells) | set(self._cell_features)
+                   if self._terrain_name(pos) == target}
         if not targets:
             return f"No {target} found on current floor"
-
-        # Walkable check — anything that isn't a wall or unknown
-        walkable = frozenset({'.', '+', '\'', '>', '<', '_', '@', ','})
-        def is_walkable(x, y):
-            g = self._map_cells.get((x, y))
-            return g is not None and g in walkable
-
-        # BFS from player position
-        queue = deque()
-        queue.append((px, py, None))  # x, y, first_step_direction
+        if (px, py) in targets:
+            return f"Already at {target}"
+        walkable = {"floor", "door", "open door", "upstairs", "downstairs", "altar"}
+        queue = deque([(px, py, None)])
         visited = {(px, py)}
-        
-        DIRS = [
-            (0, -1, 'n'), (0, 1, 's'), (-1, 0, 'w'), (1, 0, 'e'),
-            (-1, -1, 'nw'), (1, -1, 'ne'), (-1, 1, 'sw'), (1, 1, 'se'),
-        ]
-
+        dirs = [(0,-1,'n'), (0,1,'s'), (-1,0,'w'), (1,0,'e'),
+                (-1,-1,'nw'), (1,-1,'ne'), (-1,1,'sw'), (1,1,'se')]
         while queue:
-            x, y, first_dir = queue.popleft()
-            for dx, dy, dname in DIRS:
-                nx, ny = x + dx, y + dy
-                if (nx, ny) in visited:
+            x, y, first = queue.popleft()
+            for dx, dy, direction in dirs:
+                pos = (x + dx, y + dy)
+                if pos in visited or self._terrain_name(pos) not in walkable:
                     continue
-                if not is_walkable(nx, ny):
-                    continue
-                visited.add((nx, ny))
-                step_dir = first_dir or dname  # remember which direction we went first
-                if (nx, ny) in targets:
-                    dist = max(abs(nx - px), abs(ny - py))
-                    return f"Move {step_dir} (path to {target}, {dist} tiles away)"
-                queue.append((nx, ny, step_dir))
-
+                visited.add(pos)
+                step = first or direction
+                if pos in targets:
+                    dist = max(abs(pos[0] - px), abs(pos[1] - py))
+                    return f"Move {step} (path to {target}, {dist} tiles away)"
+                queue.append((*pos, step))
         return f"No walkable path to {target} found"
 
     # Tile flag constants for monster behavior/status (from tile-flags.h)
@@ -242,7 +226,9 @@ class GameState:
         px, py = self._position
         enemies = []
         for (mx, my), mon in self._monsters.items():
-            if not mon:
+            if not mon or mon.get("att", 0) != 0:
+                continue
+            if self._tile_bg.get((mx, my), 0) & BG_NOT_VISIBLE:
                 continue
             dx, dy = mx - px, my - py
             dist = max(abs(dx), abs(dy))
@@ -337,9 +323,7 @@ class GameState:
         parts = []
         
         # Position info
-        current_cell = self._map_cells.get((px, py), ".")
-        terrain_name = {"#": "wall", ".": "floor", "+": "door", "'": "open door", 
-                       ">": "downstairs", "<": "upstairs", "~": "water", "≈": "deep water"}.get(current_cell, "unknown")
+        terrain_name = self._terrain_name((px, py))
         parts.append(f"Position: {self._place or 'Unknown'}:{self._depth or '?'} ({terrain_name})")
         
         # Adjacent tiles (8 neighbors)
@@ -349,25 +333,8 @@ class GameState:
                 if dx == 0 and dy == 0:
                     continue
                 nx, ny = px + dx, py + dy
-                cell = self._map_cells.get((nx, ny), " ")
-                direction = ""
-                if dy < 0: direction += "N"
-                elif dy > 0: direction += "S"
-                if dx > 0: direction += "E"
-                elif dx < 0: direction += "W"
-                if cell == "#":
-                    adj_tiles.append(f"{direction}:wall")
-                elif cell == "+":
-                    adj_tiles.append(f"{direction}:door")
-                elif cell == ">":
-                    adj_tiles.append(f"{direction}:down")
-                elif cell == "<":
-                    adj_tiles.append(f"{direction}:up")
-                elif cell == ".":
-                    adj_tiles.append(f"{direction}:floor")
-                elif cell == " ":
-                    adj_tiles.append(f"{direction}:unseen")
-        
+                direction = ("N" if dy < 0 else "S" if dy > 0 else "") + ("E" if dx > 0 else "W" if dx < 0 else "")
+                adj_tiles.append(f"{direction}:{self._terrain_name((nx, ny))}")
         parts.append(f"Adjacent: {', '.join(adj_tiles)}")
         
         # Nearby items on ground (within 3 tiles)
@@ -393,8 +360,8 @@ class GameState:
         
         # Retreat options (nearest upstairs)
         nearest_up = None
-        for (x, y), glyph in self._map_cells.items():
-            if glyph == "<":
+        for (x, y) in set(self._map_cells) | set(self._cell_features):
+            if self._terrain_name((x, y)) == "upstairs":
                 dx, dy = x - px, y - py
                 dist = max(abs(dx), abs(dy))
                 if nearest_up is None or dist < nearest_up[3]:
@@ -438,6 +405,8 @@ class GameState:
             for e in enemies:
                 status_str = f", {e['status']}" if e.get('status') else ""
                 parts.append(f"  {e['name']} ({e['direction']}, dist {e['distance']}, threat {e['threat']}{status_str})")
+        else:
+            parts.extend(["", "--- Enemies ---", "No currently visible enemies. Recent messages and remembered map glyphs may be stale."])
         # Environmental effects at player position
         overlays = self.get_cell_overlays_at()
         if overlays:
@@ -454,8 +423,18 @@ class GameState:
         parts.append("")
         parts.append("--- Tactical ---")
         parts.append(self.get_tactical_readout())
+        if self._place == "Dungeon" and self._depth == 1 and not self._has_orb:
+            parts.append("D:1: the dungeon exit is not a retreat staircase; explore, do not ascend.")
+        if self._map_cells:
+            parts.extend(["", "--- Local map (north up, @ player) ---", self.get_map()])
+        if self._current_popup or self._current_menu or self._pending_prompt:
+            parts.extend(["", "--- Pending UI ---", self.read_ui()])
+        if self._input_mode in TARGET_MODES:
+            parts.append("Targeting mode: respond(direction), respond(confirm), or respond(escape).")
         if self._is_dead:
-            parts.append("\n*** GAME OVER \u2014 YOU ARE DEAD ***")
+            parts.append("\n*** GAME OVER — YOU ARE DEAD ***")
+        elif self._exit_reason:
+            parts.append(f"\n*** GAME ENDED: {self._exit_reason} ***")
         return "\n".join(parts)
 
     def write_note(self, text: str, page: str = "") -> str:

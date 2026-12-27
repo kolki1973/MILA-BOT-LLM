@@ -4,6 +4,7 @@ Priority (highest wins): CLI args > config.json > defaults here
 """
 
 import json
+import os
 from pathlib import Path
 
 DEFAULTS = {
@@ -18,19 +19,30 @@ DEFAULTS = {
     "base_url": None,
     "api_key": None,
 
+    # Local Ollama provider (native API)
+    "ollama_num_ctx": 16384,
+    "ollama_num_predict": 2048,
+    "ollama_temperature": 0.2,
+    "ollama_history_turns": 8,
+    "ollama_max_tool_calls": 1,  # refresh game state before another action
+    "ollama_keep_alive": "5m",
+
     # Gameplay
+    "save_dir": None,          # local WebTiles save directory, if available
+    "experience_dir": None,      # optional local action log
     "single": False,
     "narrate_interval": 5,  # 0 = disable forced narration
 
     # Timeouts
     "silent_timeout": 60,   # seconds with no output = stuck
-    "max_retries": 5,       # consecutive timeouts before abandoning game
+    "max_retries": 5,       # consecutive timeouts before saving and stopping
     "turn_timeout": 120,    # per-turn timeout (seconds)
 
     # Debug
     "debug": False,         # enable DEBUG-level logging (tool calls, etc.)
 
     # Overlay
+    "overlay_host": "127.0.0.1",
     "overlay_port": 8889,   # SSE server port for stream overlay
 
     # Post-death analyzer
@@ -38,7 +50,7 @@ DEFAULTS = {
     "analyzer_model": "claude-sonnet-4.5",  # model for analysis
 }
 
-CONFIG_PATH = Path(__file__).parent.parent / "config.json"
+CONFIG_PATH = Path(os.environ.get("MILA_CONFIG_PATH", str(Path(__file__).parent.parent / "config.json")))
 
 
 def load_config(cli_args=None) -> dict:
