@@ -69,6 +69,7 @@ completed a qualifying real-data automatic training cycle. No win-rate
 or dungeon-completion guarantee.
 
 - ./learn.sh --status shows readiness and model.
+- ./learn.sh --report shows observed action outcomes and recent death windows (not causal evidence).
 - --no-self-learn disables automatic training; --v3-model fixes the
   released adapter.
 - ./install.sh --base-only skips full model bootstrap. Then run
@@ -78,10 +79,10 @@ or dungeon-completion guarantee.
 
 ## Release status
 
-Independent port and policy: 55 public-package Python unit tests, including
-293 Lua policy assertions; original Gentoo project has 76 unit tests.
-The isolated escape-hatch recovery was also tested against a copy of a real
-saved game. The one-command fresh-machine install and the first actual
+Independent port and policy: 58 public-package Python unit tests, including
+304 Lua policy assertions; original Gentoo project has 79 unit tests.
+The isolated escape-hatch recovery and the New Year survival changes were
+also tested against copies of real saved games. See [the update notes](docs/2027-01-01-survival-learning.md). The one-command fresh-machine install and the first actual
 automatic GPU update still need end-to-end validation. Issues and testing
 reports welcome.
 

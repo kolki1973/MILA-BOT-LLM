@@ -72,6 +72,34 @@ class LearningTests(unittest.TestCase):
         self.store.record("outcome",r.run,dict(turn=44,outcome="death"))
         self.assertEqual(self.store.learning_stats()["worse"],1)
         self.assertTrue(self.store.learned_feedback(r)[0]["death_nearby"])
+    def test_exact_terminal_without_next_observation(self):
+        r=request();self.record(r)
+        self.store.record("outcome",r.run,dict(turn=r.turn,outcome="death"))
+        self.assertEqual(self.store.learning_stats()["worse"],1)
+        case=self.store.learned_feedback(r)[0]
+        self.assertTrue(case["terminal_without_followup"])
+        self.assertIsNone(case["hp_after"])
+        self.assertIsNone(case["visible_after"])
+        self.assertEqual(case["turns"],0)
+
+    def test_unobserved_terminal_not_same_turn_is_not_evidence(self):
+        r=request();self.record(r)
+        self.store.record("outcome",r.run,dict(turn=r.turn+2,outcome="death"))
+        self.assertEqual(self.store.learning_stats()["measured"],0)
+
+    def test_read_only_progress_report(self):
+        from selflearn.report import report
+        r=request();self.record(r)
+        self.store.record("outcome",r.run,dict(turn=r.turn,outcome="death"))
+        with self.store.connect() as c:
+            c.execute("INSERT INTO deaths VALUES (?,?,?,?)",("id","D:4","ogre",json.dumps({"place":"D:4","turn":"135","killer":"ogre"})))
+        data=report(self.store.path)
+        self.assertEqual(data["measured"],1)
+        self.assertEqual(data["immediate_terminal_observations"],1)
+        self.assertEqual(data["recent_20_deaths"]["median_dungeon_death_depth"],4)
+        self.assertEqual(data["previous_20_deaths"]["deaths"],0)
+        self.assertEqual(data["actions"]["retreat"]["worse"],1)
+
     def test_overlapping_episodes(self):
         for i in range(1,5):
             r=request(seq=i,turn=42+i);self.record(r);self.obs(r,"next",1);self.obs(r,"later",8)

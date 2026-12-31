@@ -299,6 +299,7 @@ local function item_info()
                     -- read/quaff menu, never interpret a label as a pack index.
                     if not failed[kind..":"..label.."::"] then
                         result[key]=label
+                        if key=="enchant_weapon" then result.enchant_weapon_count=it.quantity end
                         result.consumables[kind..":"..label]=name
                     end
                 end
@@ -372,7 +373,13 @@ local function wand_allowed(slot,id,x,y,m)
     end
     if id==35 and m:res_corr()>0 or id==40 and m:res_fire()>0 or id==27 and m:res_cold()>0 then return false end
     if (id==36 or id==17 or id==37) and (m:is_caught() or m:is_constricted() or m:is_stationary()) then return false end
-    if id==36 and not m:holiness("natural") then return false end
+    if id==36 then
+        local status=(m:status() or ""):lower()
+        if not m:holiness("natural") or status:find("constrict",1,true)
+            or status:find("held",1,true) then return false end
+        if last_action and last_action.kind=="wand" and last_action.wand_id==36
+            and last_action.x==x and last_action.y==y and you.turns()>(last_turn or -1000) and you.turns()-(last_turn or -1000)<=2 then return false end
+    end
     if spec.hex then
         local chance=m:defeat_wl(spec.hex,true)
         if type(chance)~="number" or chance<(id==38 and 65 or 55) then return false end
@@ -449,7 +456,7 @@ local function observe(path_budget)
     end
     s.exploration_result=exploration_result
     s.known_weapon=items.equipped_at("weapon")
-    s.enchant_weapon=s.enchant_weapon and s.known_weapon and s.known_weapon.is_identified
+    s.enchant_weapon=s.enchant_weapon and (s.enchant_weapon_count or 0)>1 and s.known_weapon and s.known_weapon.is_identified
         and s.known_weapon.is_enchantable and s.enchant_weapon or nil
     s.enchant_armour=s.enchant_armour and enchant_armour() and s.enchant_armour or nil
     s.brand_weapon=s.brand_weapon and s.known_weapon and s.known_weapon.is_identified
@@ -461,11 +468,11 @@ local function observe(path_budget)
         if not items.slot_is_available("ring") then
             local replacement
             for _,it in ipairs(items.inventory()) do
-                if it.equipped and it.equip_type=="ring" then
-                    local n=norm(it)
-                    -- Prefer to preserve evasion and important resistances.
-                    local score=n:find("slaying",1,true) and 1 or n:find("protection",1,true) and 2
-                    if score and (not replacement or score<replacement.score) then
+                if it.equipped and it.equip_type=="ring" and it.is_identified and not it.artefact and not it.is_melded then
+                    -- Never mistake "protection from fire/cold" for the
+                    -- ordinary AC ring. Preserve unique defensive resists.
+                    local score,protect=P.ring_score(norm(it),it.plus)
+                    if score and not protect and (not replacement or score<replacement.score) then
                         replacement={slot=it.slot,score=score,name=norm(it)}
                     end
                 end
@@ -575,7 +582,7 @@ local function observe(path_budget)
             map=view.get_map()
             frame=P.map_frame(map)
             if frame then
-                local period=P.note_mixed_navigation(mixed,frame,s.turn,last_action)
+                local period=P.note_mixed_navigation(mixed,frame,s.turn,last_action,peaceful)
                 if period then
                     log(string.format("MILA_NEXT MIXED_LOOP level=%s turn=%d period=%d retreat=%s",s.level,s.turn,period,tostring(mixed.retreat)))
                 end
@@ -856,7 +863,10 @@ local function learning_lua_trace(s,a,checked)
     local ids,offered=P.learning_choices(s,a,checked,tactical_ids,function(x,y) return signature(x)==signature(y) end)
     if not ids then return end
     -- More frequent samples only when genuine alternatives were available.
-    if not rare and s.turn-last_learning_sample<(#ids>=3 and 6 or 12) then return end
+    -- Sample each checked action at critical HP or after a heavy hit so
+    -- the final command is not lost between ordinary sampling intervals.
+    local critical=s.hp/s.max_hp<=.45 or (s.hp_loss or 0)>=s.max_hp*.15
+    if not rare and not critical and s.turn-last_learning_sample<(#ids>=3 and 6 or 12) then return end
     local seq=client:request_v5(s.turn,s.hp,s.max_hp,"critical",ids,learning_context(s),true)
     if not seq then return end
     last_learning_sample=s.turn
@@ -918,7 +928,7 @@ local function maintain_skills(turn)
     log("MILA_NEXT SKILLS ranged/fighting/dodging/armour")
 end
 local function upkeep(s)
-    if not s.safe or #s.enemies>0 or s.invisible or s.recent_contact then return end
+    if not s.safe or #s.enemies>0 or s.invisible or s.recent_contact or s.poisoned or s.teleporting or s.immobile or s.confused then return end
     if s.can_read and s.identify and s.hp/s.max_hp>=.65 and not s.poisoned and not s.teleporting and not s.immobile then
         return {kind="read",slot=s.identify,reason="identify emergency supplies first"}
     end
@@ -940,7 +950,29 @@ local function upkeep(s)
     end
     if best then return gear_action(best) end
     if s.can_read and s.brand_weapon then return {kind="read",slot=s.brand_weapon,reason="brand unbranded ranged weapon"} end
-    -- Fill unused compatible slots; never strip existing armour or rings.
+    -- Prioritize known useful rings in empty slots or replace clearly worse
+    -- ordinary rings after a safe contact window. Unknown artefacts and
+    -- unique resistances are deliberately not removed.
+    local ring_best,ring_score,ring_old,old_score
+    for _,it in ipairs(items.inventory()) do
+        if it.equip_type=="ring" and it.is_identified and not it.is_useless and not it.artefact and not it.is_melded then
+            local score,protect=P.ring_score(norm(it),it.plus)
+            if score then
+                if not it.equipped and not failed[signature(gear_action(it))] and (not ring_score or score>ring_score) then
+                    ring_best,ring_score=it,score
+                elseif it.equipped and not protect and not failed[signature(gear_action(it,"remove"))] and (not old_score or score<old_score) then
+                    ring_old,old_score=it,score
+                end
+            end
+        end
+    end
+    if ring_best then
+        if items.slot_is_available("ring") then return gear_action(ring_best) end
+        if ring_old and ring_score>old_score+1.5 then
+            local a=gear_action(ring_old,"remove");a.reason="safe known ring upgrade";return a
+        end
+    end
+    -- Fill unused compatible slots; never strip blindly.
     for _,it in ipairs(items.inventory()) do
         local eq=it.equip_type
         if not it.equipped and not it.is_useless and eq and eq~="weapon" and eq~="shield" and eq~="offhand"
@@ -955,8 +987,8 @@ local function upkeep(s)
         if it.is_identified and not it.equipped and not it.is_useless and it.ac and it.equip_type and it.equip_type~="shield"
             and type(it.plus)=="number" then
             local old=items.equipped_at(it.equip_type)
-            if old and old.is_identified and not old.is_melded and type(old.plus)=="number" and it.plus>old.plus
-                and norm(it):gsub("^[+-]%d+ ","")==norm(old):gsub("^[+-]%d+ ","") then
+            local function profile(i) return {name=norm(i),ac=i.ac,encumbrance=i.encumbrance,plus=i.plus,branded=i.branded,artefact=i.artefact} end
+            if old and old.is_identified and not old.is_melded and P.armour_upgrade(profile(it),profile(old)) then
                 local a=gear_action(it)
                 if not failed[signature(a)] then return a end
             end
@@ -1287,7 +1319,7 @@ local function tick(path_budget)
         and not s.confused and not s.petrifying and not s.immobile then
         a,choices={kind="equip",slot=s.sinv_ring,gear_name=s.sinv_ring_name,gear_type="ring"},nil
     end
-    if a.kind=="remove" then pending_sinv=true end
+    if a.kind=="remove" and a.reason=="see invisible swap" then pending_sinv=true end
     if s.see_invisible or not s.sinv_ring then pending_sinv=false end
     if not s.qwen_retreat and not s.recent_contact then
         local maintenance=upkeep(s)

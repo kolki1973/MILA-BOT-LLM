@@ -27,7 +27,16 @@ def grade(row):
         if candidate not in json.loads(row["candidates"] or "[]"):return None
         turn=row["turn"]
         first=_obs(row["next_obs"],turn,1,3)
-        if not first or not 0<row["hp"]<=row["max_hp"]:return None
+        if not 0<row["hp"]<=row["max_hp"]:return None
+        # The final native command can kill us before another observation.
+        # Only an exact confirmed terminal event qualifies; no invented HP.
+        if not first:
+            if row["next_obs"] or row["later_obs"] or row["terminal"]!="death" or row["outcome_turn"]!=turn:
+                return None
+            return dict(outcome="worse",actual_candidate=candidate,actual=CANDIDATES[candidate],
+                        source=row["action_source"],hp_before=[row["hp"],row["max_hp"]],
+                        hp_after=None,visible_after=None,danger_after=None,turns=0,
+                        death_nearby=True,level=row["level"],level_after=None,terminal_without_followup=True)
         last=_obs(row["later_obs"],turn,8,20)
         death=row["terminal"]=="death" and type(row["outcome_turn"]) is int and first["turn"]<=row["outcome_turn"]<=turn+12
         if not death and not last:return None

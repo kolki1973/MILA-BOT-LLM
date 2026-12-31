@@ -1,10 +1,17 @@
 from pathlib import Path
 import json
+import logging
 from functools import lru_cache
 
 @lru_cache(maxsize=1)
 def database():
-    return json.loads((Path(__file__).resolve().parents[1]/"knowledge/monsters-0.35.json").read_text())["monsters"]
+    try:
+        data=json.loads((Path(__file__).resolve().parents[1]/"knowledge/monsters-0.35.json").read_text())["monsters"]
+        if not isinstance(data,dict):raise ValueError("invalid monster index")
+        return data
+    except (OSError,ValueError,TypeError,KeyError) as exc:
+        logging.getLogger(__name__).warning("Monster index unavailable; using live observations only: %s",exc)
+        return {}
 
 SPECIAL={
  "amaemon":"Poison plus summoned scorpions; avoid sustained exposure, prioritize curing, early disengagement.",

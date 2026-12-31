@@ -47,6 +47,9 @@ def balanced(items,seen,system,split,used_identities):
     per=collections.defaultdict(list)
     for a,l,e in items:
         if source(a) not in seen:per[a["run"]].append((a,l,e))
+    labels=collections.Counter(l for seq in per.values() for _,l,_ in seq)
+    for seq in per.values():
+        seq.sort(key=lambda t:(t[2]["kind"]!="comparative",labels[t[1]],t[0]["turn"]))
     out=[]
     for i in range(4):
         for run,seq in sorted(per.items()):

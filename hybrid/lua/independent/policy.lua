@@ -189,9 +189,19 @@ function P.note_navigation(nav,turn)
     while #nav.motion>24 do table.remove(nav.motion,1) end
     if not moved and not migrated then return end
     local edges,period=P.navigation_loop(nav.motion)
+    -- Clear an emergency detour once eight distinct peaceful steps prove
+    -- progress; a repeated position resets the streak.
+    if next(nav.avoid) and moved then
+        local key=nav.x..","..nav.y
+        nav.recovery=nav.recovery or {}
+        if nav.recovery[key] then nav.recovery={} end
+        nav.recovery[key]=true
+        local count=0;for _ in pairs(nav.recovery) do count=count+1 end
+        if count>=8 and not edges then nav.avoid={};nav.recovery=nil end
+    else nav.recovery=nil end
     if edges then
         for edge in pairs(edges) do nav.avoid[edge]=turn+80 end
-        nav.motion={{x=nav.x,y=nav.y}}
+        nav.motion={{x=nav.x,y=nav.y}};nav.recovery=nil
         return period
     end
 end
@@ -218,13 +228,13 @@ function P.map_frame(map)
     return {x=-minx,y=-miny,shape=n..":"..(maxx-minx)..":"..(maxy-miny)}
 end
 
-function P.note_mixed_navigation(state,frame,turn,previous)
+function P.note_mixed_navigation(state,frame,turn,previous,peaceful)
     if not frame or state.turn==turn then return end
     state.turn=turn
     if state.shape~=frame.shape then
-        state.shape=frame.shape;state.history={};state.avoid={};state.until_turn=nil;state.retreat=nil
+        state.shape=frame.shape;state.history={};state.avoid={};state.until_turn=nil;state.retreat=nil;state.recovery=nil
     end
-    if state.until_turn and turn>=state.until_turn then state.avoid={};state.until_turn=nil;state.retreat=nil end
+    if state.until_turn and turn>=state.until_turn then state.avoid={};state.until_turn=nil;state.retreat=nil;state.recovery=nil end
     state.history=state.history or {};state.avoid=state.avoid or {}
     local moving=previous and (previous.kind=="move" or previous.kind=="explore")
     if not moving then state.history={} end
@@ -235,6 +245,16 @@ function P.note_mixed_navigation(state,frame,turn,previous)
     history[#history+1]={x=frame.x,y=frame.y,kind=previous and previous.kind,retreat=not not retreat}
     while #history>24 do table.remove(history,1) end
     local edges,period=P.navigation_loop(history)
+    if state.until_turn and peaceful and moving then
+        local key=frame.x..","..frame.y
+        state.recovery=state.recovery or {}
+        if state.recovery[key] then state.recovery={} end
+        state.recovery[key]=true
+        local count=0;for _ in pairs(state.recovery) do count=count+1 end
+        if count>=8 and not edges then
+            state.avoid={};state.until_turn=nil;state.retreat=nil;state.recovery=nil
+        end
+    else state.recovery=nil end
     if not edges then return end
     local explore,move,escaping=false,false,false
     for i=#history-period+1,#history do
@@ -247,7 +267,7 @@ function P.note_mixed_navigation(state,frame,turn,previous)
     if not (explore and move or escaping) then return end
     for edge in pairs(edges) do state.avoid[edge]=true end
     state.until_turn=turn+80;state.retreat=escaping or state.retreat
-    state.history={{x=frame.x,y=frame.y}}
+    state.history={{x=frame.x,y=frame.y}};state.recovery=nil
     return period
 end
 
@@ -268,6 +288,30 @@ function P.ranged_score(damage,delay,plus,branded)
 end
 function P.armour_score(ac,encumbrance,plus)
     return ac+(plus or 0)-math.max(0,encumbrance)*.45
+end
+
+-- Known ordinary rings only. Keep unique defensive resistances; replace
+-- a temporary see-invisible ring only after the contact window is over.
+function P.ring_score(name,plus)
+    local n=(name or ""):lower()
+    if n:find("ring of protection",1,true) and not n:find("from",1,true) then return (plus or 0)*1.1,false end
+    if n:find("ring of evasion",1,true) then return (plus or 0)*1.2,false end
+    if n:find("ring of slaying",1,true) then return (plus or 0)*1.4,false end
+    if n:find("ring of dexterity",1,true) then return (plus or 0)*.8,false end
+    if n:find("ring of strength",1,true) then return (plus or 0)*.25,false end
+    if n:find("ring of intelligence",1,true) then return (plus or 0)*.1,false end
+    if n:find("ring of see invisible",1,true) then return 1.5,false end
+    if n:find("ring of magical power",1,true) or n:find("ring of wizardry",1,true) then return 0,false end
+    if n:find("ring of poison resistance",1,true) or n:find("ring of willpower",1,true)
+        or n:find("ring of protection from",1,true) or n:find("ring of resist corrosion",1,true) then return 3,true end
+end
+function P.armour_upgrade(new,old)
+    if not new or not old or new.artefact or old.artefact then return false end
+    if type(new.ac)~="number" or type(old.ac)~="number" or type(new.plus)~="number" or type(old.plus)~="number" then return false end
+    -- Never exchange a known branded/ego protection for an unbranded
+    -- item or a different ego; compare different ordinary base armours.
+    if old.branded and old.name:gsub("^[+-]%d+ ","")~=new.name:gsub("^[+-]%d+ ","") then return false end
+    return P.armour_score(new.ac,new.encumbrance or 0,new.plus)>P.armour_score(old.ac,old.encumbrance or 0,old.plus)+.9
 end
 
 -- Public monster descriptions report base travel speed; status effects
@@ -393,8 +437,15 @@ function P.blink_escape(s)
     if not s.blink or not s.blink_grid or not s.blink_range or s.mesmerised
         or s.anchored or s.afraid or s.immobile or s.confused or s.petrifying
         or not s.can_read or #s.enemies==0 then return end
-    local old=math.huge
-    for _,m in ipairs(s.enemies) do old=math.min(old,dist(0,0,m.x,m.y)) end
+    local old,old_exposure=math.huge,0
+    for _,m in ipairs(s.enemies) do
+        local d=dist(0,0,m.x,m.y)
+        old=math.min(old,d)
+        if (m.range or 1)>(m.reach or 1) and d<=(m.range or 1)
+            and (not s.blink_los or s.blink_los(0,0,m)) then
+            old_exposure=old_exposure+1+(m.threat or 1)
+        end
+    end
     local best,score
     for y=-s.blink_range,s.blink_range do
         for x=-s.blink_range,s.blink_range do
@@ -406,7 +457,7 @@ function P.blink_escape(s)
                     nearest=math.min(nearest,d)
                     if d<=math.max(1,m.reach or 1) then legal=false;break end
                 end
-                if legal and nearest>=math.max(3,old+1) then
+                if legal then
                     local cell=s.blink_grid(x,y)
                     if cell and cell.walk and not cell.occupied and not cell.invisible then
                         for _,m in ipairs(s.enemies) do
@@ -415,8 +466,14 @@ function P.blink_escape(s)
                                 exposure=exposure+1+(m.threat or 1)
                             end
                         end
-                        local value=nearest*6-exposure*12+(cell.up and 18 or 0)+jump*.2-P.risk(s,x,y)
-                        if not score or value>score then
+                        local separation=nearest>=math.max(3,old+1)
+                        local cover=old_exposure>0 and exposure<old_exposure
+                        -- Jumping further in the same exposed firing lane is
+                        -- not escape. Exception: a checked usable upstairs.
+                        local improvement=(cell.up and s.may_ascend) or cover
+                            or separation and (old_exposure==0 and exposure==0)
+                        local value=nearest*6-exposure*15+(cell.up and 25 or 0)+jump*.2-P.risk(s,x,y)
+                        if improvement and (not score or value>score) then
                             best,score=action("blink",{slot=s.blink,x=x,y=y,reason="checked escape landing"}),value
                         end
                     end
@@ -791,7 +848,7 @@ end
 -- dangerous ranged opponent may be worth more than a long projected
 -- staircase route. Never infer unseen geometry or run from a fast pursuer.
 function P.break_ranged_contact(s,retreat,chase)
-    if not retreat or retreat.kind~="move" or not s.cover_from or chase.fast or chase.adjacent>=2
+    if not retreat or retreat.kind~="move" or not s.cover_from or (chase.fast and (chase.fast.range or 1)<=math.max(2,chase.fast.reach or 1)) or chase.adjacent>=2
         or s.immobile or s.confused or s.mesmerised then return false end
     local x,y=retreat.dx,retreat.dy
     if not x or not y or not viable(s,x,y) or P.risk(s,x,y)>=P.risk(s,0,0)-.5 then return false end
@@ -883,6 +940,10 @@ function P.wand_actions(s,target)
                 local score=spec.priority + (m.threat or 0)*8 - d
                     + (m==target and 8 or 0)
                     + ((m.pace or 1)>1.05 and (id==36 or id==17 or id==37) and 20 or 0)
+                -- Roots do not stop a centaur or caster firing.
+                if (m.range or 1)>=4 and (m.range or 1)>(m.reach or 1) then
+                    if id==36 then score=score-48 elseif id==16 or id==17 or id==37 then score=score+20 end
+                end
                 if (m.wounds or 0)>=5 and not (s.stalled_shots and s.stalled_shots>=3) then score=score-24 end
                 local candidate=action("wand",{slot=slot,x=m.x,y=m.y,wand_id=id,reason="checked wand of "..spec.name})
                 local c=choices[id]
@@ -1015,7 +1076,8 @@ function P.decide(s)
         return action("wait",{reason="monitor poison"})
     end
     local threat,near,petrify,serious,reach_pressure,disable_threat=0,0,false,0,0,false
-    local ranged_pressure,strong_ranged=false,false
+    local ranged_pressure,strong_ranged,burst=false,false,false
+    local fast_ranged=false
     local target,target_score
     for _,m in ipairs(s.enemies) do
         threat=math.max(threat,m.threat or 0)
@@ -1025,8 +1087,13 @@ function P.decide(s)
         disable_threat=disable_threat or m.mesmeriser or (m.threat or 0)>=3 and d<=math.max(4,m.range or 1)
         if (m.threat or 0)>=2 and (m.range or 1)>=4 and (m.range or 1)>(m.reach or 1) and d<=m.range then
             ranged_pressure=true
-            if (m.threat or 0)>=3 and d>=2 then strong_ranged=true end
+            local fast=(m.pace or 1)>1.15 or m.name=="centaur" or m.name=="centaur warrior"
+            fast_ranged=fast_ranged or fast
+            if ((m.threat or 0)>=3 or fast or m.name=="ijyb" or m.name=="orc priest") and d>=2 then strong_ranged=true end
         end
+        local name=(m.name or ""):lower()
+        if d<=3 and (name=="ogre" or name=="two-headed ogre" or name=="ettin" or name=="ijyb")
+            and (m.wounds or 0)<5 then burst=true end
         if d<=(m.reach or 1)+1 and (m.threat or 0)>=2 then reach_pressure=reach_pressure+1 end
         petrify=petrify or m.petrify
         if m.attackable then
@@ -1048,8 +1115,8 @@ function P.decide(s)
     -- Review strong encounters and packs while retreat is still possible.
     -- At full HP Lua may still choose a shot; advice has real alternatives.
     local pack,pack_urgent=P.pack_pressure(s)
-    local review=danger and (pack or ranged_pressure or disable_threat or threat>=3 and serious>0 or serious>=2 or reach_pressure>=1 and hp<.90)
-    local urgent=pack_urgent or ranged_pressure and hp<.90 and (s.hp_loss or 0)>=s.max_hp*.12 or (stalled or early_wand) and danger or ((s.qwen_retreat or s.advice_worsened) and danger) or s.mesmerised or s.petrifying or petrify or s.invisible or s.confused or early or P.poison_danger(s)
+    local review=danger and (pack or ranged_pressure or burst or disable_threat or threat>=3 and serious>0 or serious>=2 or reach_pressure>=1 and hp<.90)
+    local urgent=pack_urgent or burst and hp<.90 or ranged_pressure and hp<.90 and (s.hp_loss or 0)>=s.max_hp*.12 or (stalled or early_wand) and danger or ((s.qwen_retreat or s.advice_worsened) and danger) or s.mesmerised or s.petrifying or petrify or s.invisible or s.confused or early or P.poison_danger(s)
         or pressure.pressured and hp<.85
         or (danger and (hp<0.64 or (near>=2 and hp<0.90) or (threat>=3 and hp<0.85)
             or (near>0 and (s.hp_loss or 0)>=s.max_hp*.15 and hp<.80)
@@ -1077,18 +1144,18 @@ function P.decide(s)
         local immediate=s.can_read and not s.immobile and not s.petrifying
         -- A pursuing adjacent enemy gets additional opportunities to attack
         -- while we run. Use known escape resources before health is exhausted.
-        local screen=immediate and (near>0 and hp<.78 or chase.pressured and hp<.90 or pack_urgent and near>0 or s.mesmerised and hp<.70)
+        local screen=immediate and (burst and near>0 or near>0 and hp<.78 or chase.pressured and hp<.90 or pack_urgent and near>0 or s.mesmerised and hp<.70)
         local fear=screen and s.fear and P.fear_useful(s) and action("read",{slot=s.fear,reason="checked fear susceptible pursuers"})
         local butterflies=screen and s.butterflies and action("read",{slot=s.butterflies,reason="butterfly escape screen"})
-        local early_fog=strong_ranged and (s.qwen_retreat or hp<.90) and near==0
+        local early_fog=strong_ranged and (s.qwen_retreat or hp<.90 or fast_ranged) and near==0
         local fog=immediate and s.fog and (hp<.78 or strong_ranged) and not s.mesmerised and P.fog_useful(s)
             and action("read",{slot=s.fog,reason="break ranged line of sight"})
         screen=fear or butterflies
         offer(42,fear);offer(43,butterflies);offer(44,fog);offer(45,position)
         local teleport=immediate and s.teleport and not s.anchored and not s.teleporting
-            and (hp<.60 or (near>=2 and hp<.80) or chase.costly and hp<.92 or s.mesmerised and hp<.85 or reach_pressure>=2 and hp<.78 or pack_urgent and hp<.82)
+            and (hp<.60 or (near>=2 and hp<.80) or chase.costly and hp<.92 or s.mesmerised and hp<.85 or reach_pressure>=2 and hp<.78 or pack_urgent and hp<.82 or burst and hp<.75)
             and action("read",{slot=s.teleport,reason="early pursuit escape"})
-        local haste=s.haste and not s.hasted and (hp<.60 and near>0 or chase.fast and chase.distance<=3 and hp<.96)
+        local haste=s.haste and not s.hasted and (burst and near>0 or hp<.60 and near>0 or chase.fast and chase.distance<=3 and hp<.96)
             and not s.confused and not s.immobile and action("drink",{slot=s.haste,reason="create separation"})
         local cancel=s.cancel and (s.mesmerised or s.anchored and (s.blink or s.teleport))
             and action("drink",{slot=s.cancel,reason="remove disabling status"})
@@ -1099,7 +1166,7 @@ function P.decide(s)
         offer(10,blink);offer(11,teleport);offer(14,haste);offer(15,cancel)
         if s.invisible and s.sinv_ring and hp>=.60 and not s.confused and not s.immobile and not s.petrifying then
             if s.sinv_ring_open then return action("equip",{slot=s.sinv_ring,gear_name=s.sinv_ring_name,gear_type="ring"}) end
-            if s.sinv_remove then return action("remove",{slot=s.sinv_remove,gear_name=s.sinv_remove_name,gear_type="ring"}) end
+            if s.sinv_remove then return action("remove",{slot=s.sinv_remove,gear_name=s.sinv_remove_name,gear_type="ring",reason="see invisible swap"}) end
         end
         if cure then return cure end
         if healing and (hp<.45 or P.poison_critical(s)) then return healing end
@@ -1133,7 +1200,7 @@ function P.decide(s)
         end
         -- Fast pursuers and ineffective bows: use checked combat resources
         -- while there is still time, never hoard them until the killing blow.
-        if wand and (stalled or early_wand) and not chase.short and not s.invisible then
+        if wand and (stalled or early_wand or burst and (not target or (target.wounds or 0)<5)) and not chase.short and not s.invisible then
             if teleport and hp<.40 then return teleport end
             return wand
         end
@@ -1159,7 +1226,7 @@ function P.decide(s)
             if target and not s.confused and not s.invisible and not s.petrifying then
                 return action("attack",{x=target.x,y=target.y,reason="stand against costly pursuit"})
             end
-        elseif early and haste then return haste end
+        elseif (early or burst) and haste then return haste end
         -- Keep a model-approved retreat as an intention, not a single key.
         -- Critical resources and a clearly suicidal pursuit take priority.
         if s.qwen_retreat and retreat and not chase.costly then return retreat,candidates end

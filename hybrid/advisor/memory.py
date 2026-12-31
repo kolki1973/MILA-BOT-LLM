@@ -133,7 +133,7 @@ class ExperienceStore:
     def _learning_rows(self,reason=None,limit=None):
         with self.connect() as c:
             c.row_factory=sqlite3.Row
-            query="SELECT * FROM cases WHERE action_status='queued' AND actual_candidate>0 AND next_obs IS NOT NULL AND (later_obs IS NOT NULL OR terminal='death')"
+            query="SELECT * FROM cases WHERE action_status='queued' AND actual_candidate>0 AND ((next_obs IS NOT NULL AND later_obs IS NOT NULL) OR terminal='death')"
             args=[]
             if reason is not None:
                 query+=" AND reason=?";args.append(reason)

@@ -13,7 +13,7 @@ def read_rows(database):
     conn.row_factory=sqlite3.Row
     out=[]
     try:
-        for r in conn.execute("SELECT * FROM cases WHERE reason='critical' AND action_status='queued' AND actual_candidate>0 AND next_obs IS NOT NULL AND (later_obs IS NOT NULL OR terminal='death') ORDER BY rowid"):
+        for r in conn.execute("SELECT * FROM cases WHERE reason='critical' AND action_status='queued' AND actual_candidate>0 AND ((next_obs IS NOT NULL AND later_obs IS NOT NULL) OR terminal='death') ORDER BY rowid"):
             g=grade(r)
             if not g or g["actual_candidate"] not in SAFE_IDS: continue
             try:
@@ -100,10 +100,9 @@ def candidates(rows):
         by_name=collections.defaultdict(list)
         for r in pool:
             for n in r["names"] or {"__status__"}:by_name[n].append(r)
-        last={}
+        episode_candidates=[]
         for a in pool:
             if len(set(a["offered"])&SAFE_IDS)<2 or a["outcome"]=="mixed":continue
-            if abs(a["turn"]-last.get(a["run"],-10000))<30:continue
             grouped={ (b["run"],b["seq"]):b for n in a["names"] or {"__status__"} for b in by_name[n] }
             c=compare(a,grouped.values())
             if c:
@@ -115,7 +114,15 @@ def candidates(rows):
                 label,rationale=r
                 if not (a["action"]==label and a["outcome"]=="safer" or a["action"]!=label and a["outcome"]=="worse"):continue
                 evidence={"kind":"rule_supported_observation","rationale":rationale,"actual":a["action"],"outcome":a["outcome"]}
-            results[split].append((a,label,evidence));last[a["run"]]=a["turn"]
+            episode_candidates.append((a,label,evidence))
+        # Prefer actual cross-run comparisons over weak rule labels when
+        # overlapping episodes compete. Never relax the eligibility gate.
+        last=collections.defaultdict(list)
+        episode_candidates.sort(key=lambda t:(t[2]["kind"]!="comparative",t[0]["turn"]))
+        for a,label,evidence in episode_candidates:
+            if any(abs(a["turn"]-t)<30 for t in last[a["run"]]):continue
+            last[a["run"]].append(a["turn"])
+            results[split].append((a,label,evidence))
     return results
 
 if __name__=="__main__":

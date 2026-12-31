@@ -564,3 +564,29 @@ check(#ids==2 and offered[1]==nil,"changed action cannot inherit stale alternati
 ids,offered=p.learning_choices(state{ranged=true},shot,nil,{1,18},same)
 check(#ids==2 and offered[18]==shot,"hard Lua action records only that action")
 print("PASS "..count.." policy assertions including pack, ranged cover, learning telemetry")
+-- New-year observed centaur, ogre, navigation and equipment regressions.
+local centaur={name="centaur",x=4,y=0,range=7,reach=1,pace=1.5,threat=2,attackable=true,wands={[36]="a",[17]="b"}}
+local exposed=state{hp=20,max_hp=30,can_read=true,safe=false,ranged=true,enemies={centaur},blink="z",blink_range=4,
+    blink_grid=function(x,y) return {walk=x==-2} end,blink_los=function() return true end}
+check(not p.blink_escape(exposed),"do not burn blink in unchanged centaur firing lane")
+exposed.blink_los=function(x,y) return x>=-1 end
+check(p.blink_escape(exposed).x<=-2,"real cover is a useful blink")
+local _,wand=p.wand_actions(exposed,centaur)
+check(wand.wand_id==17,"disable ranged shooter rather than merely root")
+exposed.blink=nil;exposed.fog="f";exposed.hp=30
+check(p.decide(exposed).slot=="f","early fog against fast ranged pressure")
+local ogre={name="ogre",x=1,y=0,range=1,reach=1,pace=1,threat=2,attackable=true,wands={[16]="l"}}
+local burststate=state{safe=false,ranged=true,can_read=true,enemies={ogre},grid=function(x,y) return {walk=math.abs(x)<=3 and math.abs(y)<=3} end}
+check(p.decide(burststate).kind=="wand","use combat resource before ogre burst")
+local recovery={shape="known",history={},avoid={edge=true},until_turn=100}
+for i=1,8 do p.note_mixed_navigation(recovery,{shape="known",x=i,y=1},i,{kind="move"},true) end
+check(not recovery.until_turn and not next(recovery.avoid),"resume native exploration after proven recovery")
+local repeating={shape="known",history={},avoid={edge=true},until_turn=100}
+for i=1,12 do p.note_mixed_navigation(repeating,{shape="known",x=(i%2),y=1},i,{kind="move"},true) end
+check(repeating.until_turn and next(repeating.avoid),"repeated cells cannot clear detour")
+check(p.ring_score("ring of slaying",5)>p.ring_score("ring of intelligence",5),"hunter ring scoring")
+local _,protected=p.ring_score("ring of poison resistance",0)
+check(protected,"protect a unique defensive resistance")
+check(p.armour_upgrade({name="+2 ring mail",ac=5,plus=2,encumbrance=7},{name="+0 leather armour",ac=3,plus=0,encumbrance=4}),"ordinary armour material improvement")
+check(not p.armour_upgrade({name="+3 ring mail",ac=5,plus=3,encumbrance=7},{name="+0 leather armour of fire resistance",ac=3,plus=0,encumbrance=4,branded=true}),"preserve known armour resistance")
+print("PASS "..count.." policy assertions including new year regressions")
