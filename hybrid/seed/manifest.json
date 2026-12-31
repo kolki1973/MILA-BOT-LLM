@@ -1,0 +1,37 @@
+{
+  "train": 1800,
+  "eval": 200,
+  "historical_audit": 67,
+  "new_ai_reviewed_real": {
+    "train": 27,
+    "eval": 9
+  },
+  "omitted_overlength": [],
+  "sha256": {
+    "train.jsonl": "cefe30fcfdfa7b05904ebc4fe04629fdc089a43c426f16c399702015bb476151",
+    "eval.jsonl": "60190a7863fea6240f18770ca0b85e5ceffd84032a670b2cd44e52c423df4c62"
+  },
+  "note": "Original V3 labels and game-context prompts; metadata run groups pseudonymized. Game-reference fields contain factual DCSS-derived annotations, see attribution. No causal reward or win-rate proof.",
+  "counts": {
+    "train": {
+      "V2 replay/regression": 1000,
+      "new synthetic": 773,
+      "new real AI-reviewed": 27
+    },
+    "eval": {
+      "new synthetic": 91,
+      "V2 replay/regression": 100,
+      "new real AI-reviewed": 9
+    }
+  },
+  "token_lengths": {
+    "train": [
+      525,
+      1350
+    ],
+    "eval": [
+      527,
+      1252
+    ]
+  }
+}

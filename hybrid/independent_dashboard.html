@@ -1,0 +1,73 @@
+<!doctype html>
+<html lang="de">
+<head>
+<meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>MILA Next · Live</title>
+<style>
+:root{color-scheme:dark;--bg:#101317;--panel:#1a1e24;--line:#333943;--text:#e9e9eb;--muted:#a3aab5;--red:#ed6b72;--green:#73d39e;--gold:#edc477;--blue:#8ebdf4}
+*{box-sizing:border-box}body{margin:0;background:var(--bg);color:var(--text);font:15px system-ui,sans-serif}
+main{max-width:1100px;margin:auto;padding:16px}header{display:flex;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap;border-bottom:1px solid var(--line);padding-bottom:14px}
+h1{font-size:23px;margin:0;color:var(--red);font-weight:750}h2{font-size:16px;margin:0 0 12px;color:var(--text)}p{margin:0}a{color:var(--blue)}.sub{font-size:12px;color:var(--muted);margin:4px 0}
+.link{display:inline-block;border:1px solid var(--line);padding:10px 13px;border-radius:8px;text-decoration:none;background:#242a33;font-weight:650}
+.grid{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:12px;margin:12px 0}.card{background:var(--panel);border:1px solid var(--line);border-radius:11px;padding:14px;min-width:0}.wide{grid-column:1/-1}
+.metrics{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:10px}.stat{background:#12161c;border-radius:7px;padding:9px;min-width:0}.stat small{color:var(--muted);display:block;font-size:12px}.stat strong{font-size:19px;font-variant-numeric:tabular-nums;overflow-wrap:anywhere}
+.bar{height:9px;border-radius:6px;background:#353a42;overflow:hidden;margin:6px 0 12px}.fill{height:100%;width:0;transition:width .25s;background:var(--green)}.magic{background:var(--blue)}.bar-label{display:flex;justify-content:space-between;font-size:13px;font-weight:650}
+.pill{display:inline-flex;align-items:center;padding:4px 10px;border-radius:20px;background:#26362f;color:var(--green);font-size:12px;font-weight:bold}.warn{color:var(--gold)}.red{color:var(--red)}.blue{color:var(--blue)}.green{color:var(--green)}.muted{color:var(--muted)}
+.items{list-style:none;padding:0;margin:0}.items li{display:flex;align-items:center;justify-content:space-between;gap:8px;padding:8px 0;border-bottom:1px solid #2e343d}.items li:last-child{border:0}.items li span{overflow-wrap:anywhere}.letter{color:var(--gold);font:13px monospace;margin-right:8px}.equipped{color:var(--green);font-size:11px;flex-shrink:0}.log{font:12px ui-monospace,monospace;white-space:pre-wrap;overflow-wrap:anywhere;height:250px;overflow:auto;background:#11151a;padding:10px;border-radius:6px;line-height:1.55}.line{display:block}.messages{height:185px}.toolbar{display:flex;justify-content:space-between;align-items:center;gap:8px}.button{background:#272e37;color:var(--text);border:1px solid var(--line);padding:6px 10px;border-radius:6px;font-size:12px}.hint{font-size:12px;color:var(--muted);margin:5px 0 10px}
+ .controls{display:flex;flex-wrap:wrap;gap:8px;margin:12px 0 0}.controls button{font:650 14px system-ui,sans-serif;padding:10px 14px;cursor:pointer}.controls button:disabled{opacity:.42;cursor:default}.controls .stop{color:var(--red);border-color:#713b40}.control-status{display:flex;justify-content:space-between;flex-wrap:wrap;gap:6px;margin-top:8px}.control-status .sub{margin:0}
+@media(max-width:650px){main{padding:10px}.grid{grid-template-columns:1fr;gap:10px}.metrics{grid-template-columns:repeat(3,minmax(0,1fr))}.card{padding:12px}.stat strong{font-size:17px}h1{font-size:21px}}
+</style>
+</head>
+<body><main>
+<header><div><h1>MILA Next · Live</h1><p class="sub" id="subtitle">Warte auf den Bot …</p></div><div><span class="pill" id="state">Warten</span> <a class="link" href="/#watch-MilaNext">Spiel ansehen</a></div></header>
+<section class="card" style="margin-top:12px"><h2 style="margin:0">Spielsteuerung</h2><div class="controls"><button type="button" class="button" id="pauseGame" disabled>Pause</button><button type="button" class="button" id="backupGame" disabled>Backup erstellen</button><button type="button" class="button stop" id="stopGame" disabled>Spiel speichern und beenden</button></div><div class="control-status"><p class="sub" id="controlMessage" role="status" aria-live="polite">Warte auf Steuerung …</p><p class="sub" id="backupInfo">Letztes Backup: –</p></div></section>
+<div class="grid">
+<section class="card wide"><h2 id="character">Charakter</h2><div class="bar-label"><span>Lebenspunkte</span><span id="hp">–</span></div><div class="bar"><div id="hpbar" class="fill"></div></div><div class="bar-label"><span>Magie</span><span id="mp">–</span></div><div class="bar"><div id="mpbar" class="fill magic"></div></div>
+<div class="metrics" id="metrics"></div><p class="hint" id="effects"></p></section>
+<section class="card"><h2>Ausgerüstet</h2><ul class="items" id="equipment"></ul></section>
+<section class="card"><h2>Inventar</h2><ul class="items" id="inventory"></ul></section>
+<section class="card wide"><h2>Spielmeldungen</h2><div class="log messages" id="messages">Noch keine Spielmeldungen.</div></section>
+<section class="card wide"><h2>Bot &amp; Qwen</h2><div class="metrics" id="botmetrics"></div><p class="hint" id="neuralLearning"></p><p class="hint" id="advisor"></p><p class="hint" id="action"></p><div class="toolbar"><h2>Live-Protokoll</h2><button class="button" id="follow">Auto-Scroll: an</button></div><div class="log" id="log"></div></section>
+</div></main>
+<script>
+const $=id=>document.getElementById(id);let follow=true, previousLog="";
+let controlToken="", controlState={}, controlMeta={}, controlBusy=false, previousControlMessage="", requestedAction="", requestedRun="", requestedUntil=0;
+try{const fragment=new URLSearchParams(location.hash.slice(1));if(fragment.has("control")){controlToken=fragment.get("control");sessionStorage.setItem("mila-control",controlToken);history.replaceState(null,"",location.pathname+location.search)}else controlToken=sessionStorage.getItem("mila-control")||""}catch(e){}
+function controlHeaders(){return controlToken?{"Authorization":"Bearer "+controlToken}:{}}
+function refreshControls(s,c){
+  controlState=s;controlMeta=c;
+  if(requestedRun&&(requestedRun!==s.run||(requestedAction==="pause"&&s.state==="paused")||(requestedAction==="resume"&&s.state==="playing")||(requestedAction==="stop"&&s.state==="stopping")||s.control_pending||Date.now()>requestedUntil))requestedRun="",requestedAction="";
+  let available=!!c.authorized&&!!c.enabled,playing=s.state==="playing",paused=s.state==="paused",pending=!!s.control_pending||!!requestedAction;
+  text("pauseGame",paused?"Weiter":"Pause");
+  $("pauseGame").disabled=controlBusy||!available||pending||!(playing||paused);
+  $("backupGame").disabled=controlBusy||!c.authorized||!c.has_save;
+  $("stopGame").disabled=controlBusy||!available||!(playing||paused||s.state==="starting")||requestedAction==="stop";
+  text("backupInfo",c.last_backup?"Letztes Backup: BAK"+c.last_backup:"Letztes Backup: –");
+  if(!c.authorized){text("controlMessage",c.enabled?"Steuerungslink aus dem Startterminal verwenden.":"Steuerung nach dem nächsten Spielstart verfügbar.")}
+  else if(!c.enabled)text("controlMessage","Steuerung nach dem nächsten Spielstart verfügbar.");
+  else if(s.control_message&&s.control_message!==previousControlMessage){text("controlMessage",s.control_message);previousControlMessage=s.control_message;}
+  else if($("controlMessage").textContent.startsWith("Warte auf Steuerung")||$("controlMessage").textContent.startsWith("Steuerung nach"))text("controlMessage","Backup kopiert den zuletzt geschriebenen Spielstand.");
+}
+async function sendControl(action){
+  if(controlBusy||!controlState.run)return;
+  if(action==="stop"&&!confirm("Spiel jetzt speichern und beenden? Der Dauerbetrieb wird beendet."))return;
+  controlBusy=true;refreshControls(controlState,controlMeta);text("controlMessage",action==="backup"?"Backup wird erstellt …":"Befehl wird gesendet …");
+  try{const r=await fetch("/control",{method:"POST",headers:{"Content-Type":"application/json",...controlHeaders()},body:JSON.stringify({action,run:controlState.run})});const d=await r.json();if(!r.ok)throw Error(d.message||("HTTP "+r.status));
+    if(action==="backup"){controlMeta.last_backup=Number(d.backup.slice(3));text("backupInfo","Letztes Backup: "+d.backup);}else{requestedRun=controlState.run;requestedAction=action;requestedUntil=Date.now()+15000;}
+    text("controlMessage",d.message);
+  }catch(e){text("controlMessage",e.message||"Befehl fehlgeschlagen.");}
+  finally{controlBusy=false;refreshControls(controlState,controlMeta);}
+}
+$("pauseGame").onclick=()=>sendControl(controlState.state==="paused"?"resume":"pause");
+$("backupGame").onclick=()=>sendControl("backup");
+$("stopGame").onclick=()=>sendControl("stop");
+function text(id,v){$(id).textContent=v??"–"}
+function stat(label,value){let d=document.createElement("div");d.className="stat";let sm=document.createElement("small");sm.textContent=label;let st=document.createElement("strong");st.textContent=value??"–";d.append(sm,st);return d}
+function stats(node,pairs){$(node).replaceChildren(...pairs.map(([label,value])=>stat(label,value)))}
+function ratio(id,key,n,max){text(id,n==null?"–":n+" / "+max);let b=$(key),r=max>0?Math.max(0,Math.min(1,n/max)):0;b.style.width=(100*r)+"%";if(id==="hp")b.style.background=r<.3?"var(--red)":r<.6?"var(--gold)":"var(--green)"}
+function itemRows(id,list){const rows=list.map(i=>{let li=document.createElement("li"),name=document.createElement("span"),letter=document.createElement("b");letter.className="letter";letter.textContent=i.letter||"";name.append(letter,document.createTextNode(i.name||"Unbekannt"));li.append(name);if(i.equipped){let mark=document.createElement("span");mark.textContent="AUSGERÜSTET";mark.className="equipped";li.append(mark)}return li});if(!rows.length){let li=document.createElement("li");li.className="muted";li.textContent="Keine Daten";rows.push(li)}$(id).replaceChildren(...rows)}
+function lines(node,data,auto){if(node==="log"&&data===previousLog)return;if(node==="log")previousLog=data;let el=$(node),top=el.scrollTop,frag=document.createDocumentFragment();for(let line of (data||"").split("\n")){let span=document.createElement("span");span.className="line";let pure=line.replace(/<\/?[a-zA-Z_]+>/g,"");span.textContent=pure;if(/ERROR|PAUSE|die|danger|failed|hits you/i.test(pure))span.classList.add("red");else if(/QWEN|ADVICE/i.test(pure))span.classList.add("blue");else if(/kill|heal|saved|SAVE_REQUEST/i.test(pure))span.classList.add("green");else if(/SHOP|purchase|gold|Found/i.test(pure))span.classList.add("warn");frag.append(span)}el.replaceChildren(frag);el.scrollTop=auto?el.scrollHeight:top}
+$("follow").onclick=()=>{follow=!follow;text("follow","Auto-Scroll: "+(follow?"an":"aus"))}
+async function refresh(){try{const r=await fetch("/status.json",{cache:"no-store",headers:controlHeaders()});if(!r.ok)throw Error("HTTP "+r.status);const d=await r.json(),s=d.status||{},p=s.player||{},age=s.updated?Math.floor(Date.now()/1000-s.updated):null,valid=age!==null&&age<20;let state=({playing:"Spielt",paused:"Pausiert",saved:"Gespeichert",dead:"Gestorben",starting:"Startet",stopping:"Speichert & beendet",stopped:"Beendet",learning:"Qwen trainiert"})[s.state]||"Warten";if(s.state==="playing"&&!valid)state="Kein neuer Zug";text("state",state);$("state").className="pill "+(s.state==="playing"&&valid?"green":s.state==="paused"||!valid?"warn":"muted");text("subtitle",p.level?((p.name||"MilaNext")+" · "+p.level+" · Zug "+p.turn):"Warte auf Spielzustand");text("character",p.species?[p.species,p.god].filter(Boolean).join(" · "):"Charakter");ratio("hp","hpbar",p.hp,p.max_hp);ratio("mp","mpbar",p.mp,p.max_mp);stats("metrics",[["Dungeon",p.level],["XL",p.xl],["Zug",p.turn],["AC",p.ac],["EV",p.ev],["SH",p.sh],["STR",p.strength],["INT",p.intelligence],["DEX",p.dexterity],["Gold",p.gold],["Gegner",p.visible_enemies],["Sicherheit",p.safe==null?null:p.safe?"Sicher":"Gefahr"]]);text("effects",p.status||"");let inv=Array.isArray(p.inventory)?p.inventory:[];itemRows("equipment",inv.filter(i=>i.equipped));itemRows("inventory",inv);lines("messages",p.messages||"Noch keine Spielmeldungen.",true);stats("botmetrics",[["Lua-Aktionen",s.actions],["Qwen-Anfragen",s.requests],["Antworten",s.replies],["Lernfälle",s.learning?.measured],["Günstig",s.learning?.safer],["Ungünstig",s.learning?.worse],["Vorbereitung",s.learning?.preparation],["Neue Notfallmittel",s.learning?.preparation_gains],["Qwen",s.advisor_enabled==null?null:s.advisor_enabled?"Aktiv":"Aus"]]);const n=d.neural||{},j=n.job||{},q=n.readiness||{},phase=({collecting:"Sammelt",validating:"Prüft Daten",training:"Trainiert Gewichte",merging:"Vereinigt Adapter",converting:"Erstellt GGUF",comparing:"Vergleicht Modelle",accepted:"Neues Modell freigegeben",rejected:"Altes Modell bleibt",deferred:"Verschoben",failed:"Fehlgeschlagen",cancelled:"Abgebrochen"})[j.phase]||"Sammelt";text("neuralLearning","Neuronales Lernen: "+phase+(q.fresh_train!=null?" · "+q.fresh_train+"/100 Trainingsfälle · "+q.fresh_eval+"/12 Prüffälle":"")+(s.advisor_model?" · "+s.advisor_model:""));text("advisor",s.advisor_last||"Noch keine Beratung.");text("action",s.pause_reason||s.last_action||"");lines("log",d.log||"",follow);refreshControls(s,d.control||{})}catch(e){text("state","Verbindung unterbrochen");$("state").className="pill red";for(const id of ["pauseGame","backupGame","stopGame"])$(id).disabled=true}setTimeout(refresh,1200)}
+refresh()
+</script></body></html>

@@ -1,0 +1,54 @@
+name = HybridProbe
+name_bypasses_menu = true
+species = Minotaur
+background = Berserker
+weapon = hand axe
+default_autopickup = false
+show_more = false
+read_persist_options = false
+<
+local run = "@RUN@"
+local mod = assert(loadfile("mila_bridge_" .. run .. "/client.lua"))()
+local client = mod.new(run, 40)
+local once = false
+local function emit(s) crawl.stderr("MILA_TEST " .. s) end
+
+function ready()
+    if once then return end
+    once = true
+    emit("LIBS " .. type(io) .. " " .. type(os) .. " " .. type(package))
+    local turn = you.turns()
+    local hp, maxhp = you.hp()
+    local cases = {
+        {name="valid", want=2, status="received"},
+        {name="compile_only", want=1, status="received"},
+        {name="old_reply", want=3, status="received"},
+        {name="invalid_option", status="timeout"},
+        {name="ambiguous", status="ambiguous"},
+        {name="no_reply", status="timeout"},
+        {name="changed_turn", status="stale"},
+    }
+    for i,c in ipairs(cases) do
+        assert(client:request(turn,hp,maxhp,"probe",{0,1,2,3}))
+        local value,status
+        if c.name == "changed_turn" then
+            value,status = client:poll(turn+1)
+        else
+            -- Only this isolated test waits. The client itself never sleeps.
+            -- Give the test fixture time to place simultaneous marker files.
+            if c.name == "ambiguous" then crawl.delay(100) end
+            for n=1,40 do
+                value,status = client:poll(turn)
+                if status ~= "pending" then break end
+                crawl.delay(20)
+            end
+        end
+        if value == c.want and status == c.status then
+            emit("PASS " .. c.name .. " " .. status .. " " .. tostring(value))
+        else
+            emit("FAIL " .. c.name .. " " .. tostring(status) .. " " .. tostring(value))
+        end
+    end
+    emit("DONE " .. you.turns() .. " " .. tostring(turn))
+end
+>

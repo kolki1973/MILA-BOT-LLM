@@ -1,0 +1,18 @@
+# Native DCSS 0.35, independent experimental automation.
+show_more = false
+# Unaimed area scrolls need no manual effect-preview confirmation.
+force_scroll_targeter -= all, fear, silence, vulnerability, immolation, torment, butterflies, summoning, poison
+explore_auto_rest = false
+autopickup = $?!+"/
+read_persist_options = true
+lua_file = rc/mila_game.lua
+macros += M \{F6} ===mila_next_toggle
+macros += M \{F7} ===mila_next_status
+# Keep animation timing independent of spectator/browser focus.
+view_delay = 100
+reduce_animations = true
+travel_delay = 20
+explore_delay = 20
+rest_delay = 0
+
+explore_stop += shops

@@ -1,0 +1,34 @@
+[game]
+version = "0.35.0"
+executable = "dependencies/crawl-console/bin/crawl"
+automation = "lua"
+lua_working_copy = "lua/independent/game.lua"
+launch_enabled = false
+
+[advisor]
+enabled = false
+endpoint = "http://127.0.0.1:11435"
+model = "mila-qwen-dcss:v003-q4_K_M-matched"
+v2_model = "mila-qwen-dcss:v002-q4_K_M-matched"
+base_model = "qwen3:8b-q4_K_M"
+timeout_seconds = 20
+minimum_turn_interval = 30
+minimum_wall_seconds = 3.0
+keep_alive = "2m"
+warmup_timeout_seconds = 90
+mode = "advice_only"
+allow_raw_commands = false
+
+[ollama]
+binary = "dependencies/ollama/bin/ollama"
+models = "ollama/models"
+host = "127.0.0.1:11435"
+cloud_enabled = false
+
+[bridge]
+enabled = false
+transport = "stderr_marker_v1"
+
+[memory]
+legacy_snapshot = "experience/import/memory-v1.sqlite3"
+live_directory = "experience/live"

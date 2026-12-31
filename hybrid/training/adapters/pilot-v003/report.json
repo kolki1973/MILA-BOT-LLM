@@ -1,0 +1,9 @@
+{
+  "base_revision": "b968826d9c46dd6066d109eabc6255188de91218",
+  "r": 8,
+  "alpha": 16,
+  "epochs": 1,
+  "learning_rate": 5e-05,
+  "steps": 450,
+  "peak_vram_mib": 9762
+}

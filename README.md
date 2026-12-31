@@ -1,5 +1,7 @@
 # MILA-BOT-LLM
 
+> **New: [MILA NEXT — independent hybrid & self-learning](hybrid/README.md)** · One-command native Linux installer, trained V3 adapter and anonymized starting experience. The original LLM bot remains below.
+
 A local LLM-controlled agent for Dungeon Crawl Stone Soup **0.35.0**. Watch the agent choose its own character, explore, fight, equip items and make decisions in the native WebTiles client.
 
 Built as a GitHub fork of [nkhoit/dcss-ai](https://github.com/nkhoit/dcss-ai), with a local Ollama provider, updated 0.35 WebTiles protocol handling, native Linux launcher and saved-game lifecycle. No Docker, Flatpak, cloud LLM subscription, screen capture, or modification of the DCSS game source is required.
