@@ -521,3 +521,46 @@ check(p.fallback(loop).kind=="move","only legal escape still usable in extremis"
 loop.here={up=true};loop.may_ascend=true
 check(p.decide(loop).kind=="up","actual staircase remains permitted")
 print("PASS "..count.." policy assertions including combat retreat loop")
+
+-- New Year's Eve: Robin's individually harmless goblins can overwhelm a
+-- low-level hunter. Strong ranged disabling foes need cover before HP falls.
+local pack=state{xl=4,turn=100,level="D:2",hp=37,max_hp=37,ranged=true,safe=false,
+  enemies={{x=4,y=1,threat=0,attackable=true},{x=5,y=0,threat=0},
+    {x=4,y=-1,threat=0},{x=6,y=1,threat=1},{x=5,y=-2,threat=0}}}
+a,choices=p.decide(pack)
+check(choices and choices[1] and choices[18],"weak early pack receives alternatives while health full")
+local prev=p.advice_state(pack)
+pack.turn=101;pack.enemies[1].x=2;pack.enemies[2].x=2;pack.enemies[3].x=3
+check(p.advice_due(p.advice_state(pack),prev)=="encounter","pack convergence bypasses advice cooldown")
+a,choices=p.decide(pack)
+check(a.kind=="move" and a.dx<0 and choices[1],"retreat before low-threat pack surrounds hunter")
+pack.xl=12
+check(p.decide(pack).kind=="attack","late-game weak group is not automatically fled")
+pack.xl=4;pack.enemies[1].restrained=true;pack.enemies[2].restrained=true
+check(not select(2,p.pack_pressure(pack)),"restrained enemies do not trigger immediate pack pressure")
+local grinder={name="Grinder",x=1,y=-4,threat=3,range=7,reach=1,pace=1,attackable=true}
+local fogstate=state{xl=3,turn=1833,level="D:3",hp=30,max_hp=30,ranged=true,safe=false,can_read=true,
+  enemies={grinder},fog="f",grid=far_stair}
+a,choices=p.decide(fogstate)
+check(choices and choices[1] and choices[44],"early ranged disable danger exposes checked fog option")
+fogstate.qwen_retreat=true
+check(p.decide(fogstate).slot=="f","honor retreat by screening ranged threat before melee or paralysis")
+fogstate.here={up=true}
+check(p.decide(fogstate).kind=="up","actual staircase still takes priority over fog")
+fogstate.here={};fogstate.can_read=false
+check(p.decide(fogstate).kind~="read","no illegal fog when unable to read")
+local priest={name="orc priest",x=2,y=0,threat=2,range=8,reach=2,pace=1,attackable=true}
+local losstate=state{hp=30,max_hp=37,safe=false,ranged=true,enemies={priest},grid=far_stair,hp_loss=7,
+  cover_from=function(x,y,m) return x>=0 end}
+a=p.decide(losstate)
+check(a.kind=="move" and a.dx<0,"break spell LOS instead of standing against projected long pursuit")
+local function same(a,b) return a.kind==b.kind and a.x==b.x and a.y==b.y and a.slot==b.slot and a.dx==b.dx and a.dy==b.dy end
+local shot={kind="attack",x=1,y=0}
+local retreat={kind="move",reason="upstairs",dx=-1,dy=0}
+local ids,offered=p.learning_choices(state{ranged=true},shot,{[18]=shot,[1]=retreat},{1,18},same)
+check(#ids==3 and offered[18]==shot and offered[1]==retreat,"cooldown telemetry keeps real checked alternatives")
+ids,offered=p.learning_choices(state{ranged=true},{kind="attack",x=2,y=0},{[18]=shot,[1]=retreat},{1,18},same)
+check(#ids==2 and offered[1]==nil,"changed action cannot inherit stale alternatives")
+ids,offered=p.learning_choices(state{ranged=true},shot,nil,{1,18},same)
+check(#ids==2 and offered[18]==shot,"hard Lua action records only that action")
+print("PASS "..count.." policy assertions including pack, ranged cover, learning telemetry")

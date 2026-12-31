@@ -41,3 +41,11 @@ neuronale Trainingszyklus hat noch keinen realen qualifizierten Durchlauf
 abgeschlossen. Keine Garantie für bessere Spielresultate.
 
 [Englisch](../README.md) · [Lizenzen](../NOTICE.md)
+
+## Update am 31.12.2026
+Frühe Gegnergruppen werden zusätzlich nach ihrer gemeinsamen Bedrohung beurteilt.
+Gefährliche Fernkämpfer lösen frühere taktische Beratung und gegebenenfalls
+Nebelschutz aus; eine nachweislich sichtunterbrechende Bewegung hat Vorrang
+vor einer ungünstigen Verfolgungseinschätzung. Auch ohne erneute Qwen-Abfrage
+werden tatsächlich geprüfte Handlungsalternativen eines Lua-Spielzugs
+protokolliert. Die Freigabeschwellen des neuronalen Trainings bleiben bestehen.

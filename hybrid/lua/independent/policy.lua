@@ -769,6 +769,39 @@ function P.potion_discovery_allowed(s)
         and (not s.heal or not s.cure)
 end
 
+-- In the early dungeon an entire weak pack can be much more dangerous
+-- than the threat number of any single member. Distant late-game trash
+-- must not trigger the same behavior.
+function P.pack_pressure(s)
+    if not ((s.xl and s.xl<=6) or (not s.xl and s.max_hp<=52)) then return false,false end
+    local within6,within3,within2=0,0,0
+    for _,m in ipairs(s.enemies) do
+        if not m.stationary and not m.restrained then
+            local d=dist(0,0,m.x,m.y)
+            if d<=6 then within6=within6+1 end
+            if d<=3 then within3=within3+1 end
+            if d<=2 then within2=within2+1 end
+        end
+    end
+    local pack=within6>=4 or within3>=3
+    return pack,pack and (within3>=3 or within2>=2 or s.hp/s.max_hp<.90)
+end
+
+-- An observed retreat step that actually breaks line of sight to a
+-- dangerous ranged opponent may be worth more than a long projected
+-- staircase route. Never infer unseen geometry or run from a fast pursuer.
+function P.break_ranged_contact(s,retreat,chase)
+    if not retreat or retreat.kind~="move" or not s.cover_from or chase.fast or chase.adjacent>=2
+        or s.immobile or s.confused or s.mesmerised then return false end
+    local x,y=retreat.dx,retreat.dy
+    if not x or not y or not viable(s,x,y) or P.risk(s,x,y)>=P.risk(s,0,0)-.5 then return false end
+    for _,m in ipairs(s.enemies) do
+        if (m.threat or 0)>=2 and (m.range or 1)>=4 and (m.range or 1)>(m.reach or 1)
+            and s.cover_from(0,0,m) and not s.cover_from(x,y,m) then return true end
+    end
+    return false
+end
+
 -- Advice is tied to an observed state, not just a fixed turn timer.
 function P.advice_state(s)
     local near,threat,names=0,0,{}
@@ -778,7 +811,8 @@ function P.advice_state(s)
         names[#names+1]=m.name or "unknown"
     end
     table.sort(names)
-    return {turn=s.turn,level=s.level,hp=s.hp,max_hp=s.max_hp,near=near,
+    local pack,pack_urgent=P.pack_pressure(s)
+    return {turn=s.turn,level=s.level,hp=s.hp,max_hp=s.max_hp,near=near,pack=pack,pack_urgent=pack_urgent,
         enemies=#s.enemies,threat=threat,invisible=s.invisible,confused=s.confused,
         petrifying=s.petrifying,poison=P.poison_danger(s),mesmerised=s.mesmerised,anchored=s.anchored,
         stalled=(s.stalled_shots or 0)>=3,encounter=table.concat(names,"|")}
@@ -798,7 +832,8 @@ function P.advice_due(current,previous)
         or current.anchored and not previous.anchored
         or current.stalled and not previous.stalled
     if changed or (old>.25 and hp<=.25) or previous.hp-current.hp>=math.max(3,math.ceil(current.max_hp*.25)) then return "worsening" end
-    if current.encounter~=previous.encounter and current.threat>=2 and current.enemies>0 then return "encounter" end
+    if current.pack and not previous.pack or current.pack_urgent and not previous.pack_urgent then return "encounter" end
+    if current.encounter~=previous.encounter and (current.threat>=2 or current.pack) and current.enemies>0 then return "encounter" end
     if elapsed>=2 and (previous.hp-current.hp>=math.max(3,math.ceil(current.max_hp*.12))
         or old>.65 and hp<=.65 or old>.45 and hp<=.45
         or current.threat>=3 and current.threat>previous.threat
@@ -980,6 +1015,7 @@ function P.decide(s)
         return action("wait",{reason="monitor poison"})
     end
     local threat,near,petrify,serious,reach_pressure,disable_threat=0,0,false,0,0,false
+    local ranged_pressure,strong_ranged=false,false
     local target,target_score
     for _,m in ipairs(s.enemies) do
         threat=math.max(threat,m.threat or 0)
@@ -987,6 +1023,10 @@ function P.decide(s)
         if d<=1 then near=near+1 end
         if d<=4 and (m.threat or 0)>=2 then serious=serious+1 end
         disable_threat=disable_threat or m.mesmeriser or (m.threat or 0)>=3 and d<=math.max(4,m.range or 1)
+        if (m.threat or 0)>=2 and (m.range or 1)>=4 and (m.range or 1)>(m.reach or 1) and d<=m.range then
+            ranged_pressure=true
+            if (m.threat or 0)>=3 and d>=2 then strong_ranged=true end
+        end
         if d<=(m.reach or 1)+1 and (m.threat or 0)>=2 then reach_pressure=reach_pressure+1 end
         petrify=petrify or m.petrify
         if m.attackable then
@@ -1007,14 +1047,15 @@ function P.decide(s)
     local early=pressure.fast and pressure.distance<=3 and (hp<.90 or near>0 or s.net~=nil)
     -- Review strong encounters and packs while retreat is still possible.
     -- At full HP Lua may still choose a shot; advice has real alternatives.
-    local review=danger and (disable_threat or threat>=3 and serious>0 or serious>=2 or reach_pressure>=1 and hp<.90)
-    local urgent=(stalled or early_wand) and danger or ((s.qwen_retreat or s.advice_worsened) and danger) or s.mesmerised or s.petrifying or petrify or s.invisible or s.confused or early or P.poison_danger(s)
+    local pack,pack_urgent=P.pack_pressure(s)
+    local review=danger and (pack or ranged_pressure or disable_threat or threat>=3 and serious>0 or serious>=2 or reach_pressure>=1 and hp<.90)
+    local urgent=pack_urgent or ranged_pressure and hp<.90 and (s.hp_loss or 0)>=s.max_hp*.12 or (stalled or early_wand) and danger or ((s.qwen_retreat or s.advice_worsened) and danger) or s.mesmerised or s.petrifying or petrify or s.invisible or s.confused or early or P.poison_danger(s)
         or pressure.pressured and hp<.85
         or (danger and (hp<0.64 or (near>=2 and hp<0.90) or (threat>=3 and hp<0.85)
             or (near>0 and (s.hp_loss or 0)>=s.max_hp*.15 and hp<.80)
             or (reach_pressure>=2 and hp<.90) or (reach_pressure>=1 and hp<.80)))
     local emergency=urgent or review
-    if s.retreat_loop and target and hp>=.80 and threat<=1 and not s.invisible
+    if s.retreat_loop and target and hp>=.80 and threat<=1 and not pack_urgent and not s.invisible
         and not s.confused and not s.petrifying and not s.mesmerised and not s.immobile
         and not P.poison_danger(s) and (s.hp_loss or 0)==0 and not s.recent_contact then
         return action("attack",{x=target.x,y=target.y,reason="break retreat loop: checked fight"})
@@ -1027,7 +1068,8 @@ function P.decide(s)
         local healing=(s.heal and (hp<.60 or chase.pressured and hp<.75 or P.poison_critical(s)))
             and action("drink",{slot=s.heal,reason="heal under pursuit"}) or nil
         local cure=(s.cure and (s.confused or P.poison_danger(s))) and action("drink",{slot=s.cure}) or nil
-        if not chase.costly then offer(1,retreat) end; offer(12,healing); offer(13,cure)
+        local cover_escape=P.break_ranged_contact(s,retreat,chase)
+        if not chase.costly or cover_escape then offer(1,retreat) end; offer(12,healing); offer(13,cure)
         if target and s.ranged and (hp>=0.45 or s.mesmerised) and not (stalled and wand) and not s.confused and not s.petrifying and not s.invisible then
             offer(18,action("attack",{x=target.x,y=target.y}))
         end
@@ -1035,15 +1077,16 @@ function P.decide(s)
         local immediate=s.can_read and not s.immobile and not s.petrifying
         -- A pursuing adjacent enemy gets additional opportunities to attack
         -- while we run. Use known escape resources before health is exhausted.
-        local screen=immediate and (near>0 and hp<.78 or chase.pressured and hp<.90 or s.mesmerised and hp<.70)
+        local screen=immediate and (near>0 and hp<.78 or chase.pressured and hp<.90 or pack_urgent and near>0 or s.mesmerised and hp<.70)
         local fear=screen and s.fear and P.fear_useful(s) and action("read",{slot=s.fear,reason="checked fear susceptible pursuers"})
         local butterflies=screen and s.butterflies and action("read",{slot=s.butterflies,reason="butterfly escape screen"})
-        local fog=immediate and s.fog and hp<.78 and not s.mesmerised and P.fog_useful(s)
+        local early_fog=strong_ranged and (s.qwen_retreat or hp<.90) and near==0
+        local fog=immediate and s.fog and (hp<.78 or strong_ranged) and not s.mesmerised and P.fog_useful(s)
             and action("read",{slot=s.fog,reason="break ranged line of sight"})
         screen=fear or butterflies
         offer(42,fear);offer(43,butterflies);offer(44,fog);offer(45,position)
         local teleport=immediate and s.teleport and not s.anchored and not s.teleporting
-            and (hp<.60 or (near>=2 and hp<.80) or chase.costly and hp<.92 or s.mesmerised and hp<.85 or reach_pressure>=2 and hp<.78)
+            and (hp<.60 or (near>=2 and hp<.80) or chase.costly and hp<.92 or s.mesmerised and hp<.85 or reach_pressure>=2 and hp<.78 or pack_urgent and hp<.82)
             and action("read",{slot=s.teleport,reason="early pursuit escape"})
         local haste=s.haste and not s.hasted and (hp<.60 and near>0 or chase.fast and chase.distance<=3 and hp<.96)
             and not s.confused and not s.immobile and action("drink",{slot=s.haste,reason="create separation"})
@@ -1077,7 +1120,8 @@ function P.decide(s)
             return action("wait",{reason="no checked mesmerised action"})
         end
         if screen then return screen end
-        if fog and (hp<.55 or not target or s.qwen_retreat) then return fog end
+        if cover_escape then return retreat end
+        if fog and (early_fog or hp<.55 or not target or s.qwen_retreat and near==0) then return fog end
         if healing and near>0 then return healing end
         -- A proven throwable net is a chance to immobilise a fast, visible
         -- natural enemy instead of running with it at our heels.
@@ -1124,6 +1168,9 @@ function P.decide(s)
         if target and #s.enemies==1 and near==1 and (target.wounds or 0)>=5
             and hp>=.35 and not s.invisible and not s.confused and not s.petrifying then
             return action("attack",{x=target.x,y=target.y})
+        end
+        if pack_urgent and retreat and not chase.costly and not s.retreat_loop then
+            return retreat,candidates
         end
         if review and not urgent and target and not s.confused then
             return action("attack",{x=target.x,y=target.y,reason="early tactical review"}),candidates
@@ -1187,6 +1234,23 @@ function P.action_id(s,a)
     elseif a.kind=="read" and a.slot~=nil then
         if a.slot==s.teleport then return 11 elseif a.slot==s.fear then return 42 elseif a.slot==s.butterflies then return 43 elseif a.slot==s.fog then return 44 end
     end
+end
+
+-- Preserve checked same-observation alternatives for telemetry-only
+-- decisions (advisor cooldown, unavailable advisor). If the final command
+-- was overridden, do not attribute old alternatives to it.
+function P.learning_choices(s,a,checked,order,same)
+    local id=P.action_id(s,a)
+    if not id then return end
+    local ids,offered={0,id},{[id]=a}
+    if not checked or not checked[id] or not same(checked[id],a) then return ids,offered end
+    for _,other in ipairs(order) do
+        if other~=id and checked[other] and #ids<16 then
+            ids[#ids+1]=other
+            offered[other]=checked[other]
+        end
+    end
+    return ids,offered
 end
 
 -- Accept advice only from the same observation's offered candidate set.

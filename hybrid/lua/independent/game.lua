@@ -844,21 +844,23 @@ end
 -- zero is not a real action; -1 denotes a Lua action outside the offered set.
 -- Record a bounded sample of autonomous tactical decisions too. A
 -- telemetry-only request never enters the Qwen queue or waits for a reply.
-local function learning_lua_trace(s,a)
+local function learning_lua_trace(s,a,checked)
     -- Rare checked survival resources should not disappear from the learning
     -- sample simply because a normal shot was recorded a few turns earlier.
     local rare=a.kind=="wand" or a.kind=="blink" or a.kind=="desperate_quaff"
         or a.kind=="move" and a.reason=="clear blocked shot"
         or a.kind=="read" and (a.slot==s.fear or a.slot==s.butterflies or a.slot==s.fog)
         or a.kind=="drink" and (a.slot==s.cancel or a.slot==s.cure or a.slot==s.heal)
-    if not client or s.turn<=last_learning_sample or not rare and s.turn-last_learning_sample<12 then return end
+    if not client or s.turn<=last_learning_sample then return end
     if #s.enemies==0 and not s.invisible and not s.confused and not s.petrifying and not s.mesmerised and not P.poison_danger(s) then return end
-    local id=P.action_id(s,a)
-    if not id then return end
-    local seq=client:request_v5(s.turn,s.hp,s.max_hp,"critical",{0,id},learning_context(s),true)
+    local ids,offered=P.learning_choices(s,a,checked,tactical_ids,function(x,y) return signature(x)==signature(y) end)
+    if not ids then return end
+    -- More frequent samples only when genuine alternatives were available.
+    if not rare and s.turn-last_learning_sample<(#ids>=3 and 6 or 12) then return end
+    local seq=client:request_v5(s.turn,s.hp,s.max_hp,"critical",ids,learning_context(s),true)
     if not seq then return end
     last_learning_sample=s.turn
-    return {seq=seq,candidates={[id]=a}}
+    return {seq=seq,candidates=offered}
 end
 local function learning_action(trace,s,a,result)
     local actual=-1
@@ -1341,7 +1343,7 @@ local function tick(path_budget)
         for _,c in pairs(trace.candidates) do if signature(c)==signature(a) then found=true;break end end
         if not found then last_learning_sample=s.turn-12;trace=nil end
     end
-    trace=trace or learning_lua_trace(s,a)
+    trace=trace or learning_lua_trace(s,a,choices)
     local prep=a.kind=="discover" or a.kind=="discover_potion" or a.kind=="read" and
         (a.slot==s.identify or a.slot==s.acquirement or a.slot==s.brand_weapon)
     local before=(s.cure and 1 or 0)+(s.heal and 1 or 0)+(s.blink and 1 or 0)+(s.teleport and 1 or 0)

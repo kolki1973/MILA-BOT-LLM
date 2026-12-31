@@ -79,7 +79,7 @@ or dungeon-completion guarantee.
 ## Release status
 
 Independent port and policy: 55 public-package Python unit tests, including
-280 Lua policy assertions; original Gentoo project has 76 unit tests.
+293 Lua policy assertions; original Gentoo project has 76 unit tests.
 The isolated escape-hatch recovery was also tested against a copy of a real
 saved game. The one-command fresh-machine install and the first actual
 automatic GPU update still need end-to-end validation. Issues and testing
